@@ -3890,6 +3890,10 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
 }
 
+void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
+    return ggml_backend_is_cuda(backend) ? (void *) static_cast<ggml_backend_cuda_context *>(backend->context)->stream() : nullptr;
+}
+
 int ggml_backend_cuda_get_device_count() {
     return ggml_cuda_info().device_count;
 }

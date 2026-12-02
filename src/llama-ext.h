@@ -113,6 +113,8 @@ LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
+LLAMA_API const struct ggml_tensor * llama_model_get_tensor(const struct llama_model * model, const char * name);
+LLAMA_API ggml_backend_t llama_context_get_backend(const struct llama_context * ctx, size_t i);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 

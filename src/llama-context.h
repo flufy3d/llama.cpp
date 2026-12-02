@@ -75,6 +75,7 @@ struct llama_context {
     uint32_t n_threads_batch() const;
 
     llama_memory_t get_memory() const;
+    ggml_backend_t get_backend(size_t i) const { return i < backends.size() ? backends[i].get() : nullptr; }
 
     // return true if the memory was updated
     bool memory_update(bool optimize);

@@ -3044,6 +3044,7 @@ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
 }
 
 ggml_tensor * llm_graph_context::build_inp_out_ids() const {
+    if (n_outputs == 0) { return nullptr; }
     // note: when all tokens are output, we could skip this optimization to spare the ggml_get_rows() calls,
     //       but this would make the graph topology depend on the number of output tokens, which can interfere with
     //       features that require constant topology such as pipeline parallelism
@@ -4696,6 +4697,11 @@ void llm_graph_context::build_pooling(
 }
 
 void llm_graph_context::build_logits() const {
+    if (n_outputs == 0) {
+        res->t_logits = nullptr;
+        if (res->t_embd != nullptr) { ggml_build_forward_expand(gf, res->t_embd); }
+        return;
+    }
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
     if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
         res->t_logits = nullptr;

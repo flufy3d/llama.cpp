@@ -4803,6 +4803,8 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     return ctx->get_memory();
 }
 
+ggml_backend_t llama_context_get_backend(const struct llama_context * ctx, size_t i) { return ctx->get_backend(i); }
+
 float * llama_get_embeddings_nextn(llama_context * ctx) {
     ctx->synchronize();
 

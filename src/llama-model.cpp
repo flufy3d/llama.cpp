@@ -4168,6 +4168,8 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
     return model->devices[i].dev;
 }
 
+const struct ggml_tensor * llama_model_get_tensor(const struct llama_model * model, const char * name) { return model->get_tensor(name); }
+
 void llama_model_set_attn_rot(struct llama_model * model, bool value) {
     model->attn_rot = value;
 }
