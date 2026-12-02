@@ -1,0 +1,102 @@
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index 1cd81eeae..a736a33a5 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -23,6 +23,7 @@ extern "C" {
+ GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
+ 
+ GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
++GGML_BACKEND_API void * ggml_backend_cuda_get_stream(ggml_backend_t backend);
+ 
+ // device buffer
+ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 21a3b8964..c2ff7862f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3890,6 +3890,10 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
+     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
+ }
+ 
++void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
++    return ggml_backend_is_cuda(backend) ? (void *) static_cast<ggml_backend_cuda_context *>(backend->context)->stream() : nullptr;
++}
++
+ int ggml_backend_cuda_get_device_count() {
+     return ggml_cuda_info().device_count;
+ }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed38..ce54bd7c4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4803,6 +4803,8 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
+     return ctx->get_memory();
+ }
+ 
++ggml_backend_t llama_context_get_backend(const struct llama_context * ctx, size_t i) { return ctx->get_backend(i); }
++
+ float * llama_get_embeddings_nextn(llama_context * ctx) {
+     ctx->synchronize();
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe51..9996921d4 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -75,6 +75,7 @@ struct llama_context {
+     uint32_t n_threads_batch() const;
+ 
+     llama_memory_t get_memory() const;
++    ggml_backend_t get_backend(size_t i) const { return i < backends.size() ? backends[i].get() : nullptr; }
+ 
+     // return true if the memory was updated
+     bool memory_update(bool optimize);
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 2dbe9fa2d..0c43e3c75 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -113,6 +113,8 @@ LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
+ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
+ 
+ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
++LLAMA_API const struct ggml_tensor * llama_model_get_tensor(const struct llama_model * model, const char * name);
++LLAMA_API ggml_backend_t llama_context_get_backend(const struct llama_context * ctx, size_t i);
+ 
+ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a86..2e658b5ae 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3044,6 +3044,7 @@ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
+ }
+ 
+ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
++    if (n_outputs == 0) { return nullptr; }
+     // note: when all tokens are output, we could skip this optimization to spare the ggml_get_rows() calls,
+     //       but this would make the graph topology depend on the number of output tokens, which can interfere with
+     //       features that require constant topology such as pipeline parallelism
+@@ -4696,6 +4697,11 @@ void llm_graph_context::build_pooling(
+ }
+ 
+ void llm_graph_context::build_logits() const {
++    if (n_outputs == 0) {
++        res->t_logits = nullptr;
++        if (res->t_embd != nullptr) { ggml_build_forward_expand(gf, res->t_embd); }
++        return;
++    }
+     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
+     if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
+         res->t_logits = nullptr;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71c1..fd036e40d 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -4168,6 +4168,8 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int
+     return model->devices[i].dev;
+ }
+ 
++const struct ggml_tensor * llama_model_get_tensor(const struct llama_model * model, const char * name) { return model->get_tensor(name); }
++
+ void llama_model_set_attn_rot(struct llama_model * model, bool value) {
+     model->attn_rot = value;
+ }

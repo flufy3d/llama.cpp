@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+# the extension is built by build.sh into python/backbone_llama/, this only packages it
+[project]
+name = "backbone_llama"
+version = "0.1.0"
+description = "llama.cpp backbone with CUDA taps and lm_head kernels for PyTorch"
+requires-python = ">=3.10"
+dependencies = ["torch"]
+
+[tool.setuptools]
+packages = ["backbone_llama"]
+package-dir = {"" = "python"}
+
+[tool.setuptools.package-data]
+backbone_llama = ["_backbone_llama*.so"]

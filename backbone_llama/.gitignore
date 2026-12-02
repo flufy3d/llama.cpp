@@ -1,0 +1,8 @@
+build/
+python/backbone_llama/_backbone_llama*.so
+__pycache__/
+*.pyc
+dist/
+*.egg-info/
+.pytest_cache/
+reports/tmp_*.json
