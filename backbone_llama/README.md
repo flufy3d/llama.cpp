@@ -27,15 +27,23 @@ The same steps with explicit CMake commands:
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 \
       -DBUILD_SHARED_LIBS=ON -DGGML_CUDA_GRAPHS=OFF -DLLAMA_CURL=OFF \
-      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF
 cmake --build build --config Release
 
 cmake -S backbone_llama -B backbone_llama/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CUDA_ARCHITECTURES=120 -DLLAMA_BUILD_DIR=$PWD/build
+      -DCMAKE_CUDA_ARCHITECTURES=120 -DLLAMA_BUILD_DIR=$PWD/build \
+      -DPython3_EXECUTABLE=$(command -v python3)
 cmake --build backbone_llama/build --config Release
 ```
 
 The extension `_backbone_llama*.so` is written to `backbone_llama/python/backbone_llama/`.
+
+* `LLAMA_BUILD_APP=OFF` is required: the unified `llama` binary links the server/CLI impl
+  libraries, which `LLAMA_BUILD_SERVER=OFF` does not build.
+* The extension is built for the interpreter that runs CMake's `FindPython3`.  Use
+  `-DPython3_EXECUTABLE=/usr/bin/python3` (or `PYTHON_EXECUTABLE=... ./backbone_llama/build.sh`)
+  when the default `python3` is not the interpreter that will import it.  A stale
+  `backbone_llama/build/CMakeCache.txt` keeps the old interpreter; delete it after switching.
 
 ## Import and runtime environment
 
