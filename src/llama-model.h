@@ -608,11 +608,12 @@ struct llama_layer {
     struct ggml_tensor * engram_pre_gamma   = nullptr;
     struct ggml_tensor * engram_hc_scale    = nullptr;
 
-    // MSA
-    struct ggml_tensor * index_q_proj = nullptr;
-    struct ggml_tensor * index_k_proj = nullptr;
-    struct ggml_tensor * index_q_norm = nullptr;
-    struct ggml_tensor * index_k_norm = nullptr;
+    // MSA / QSA
+    struct ggml_tensor * index_q_proj     = nullptr;
+    struct ggml_tensor * index_k_proj     = nullptr;
+    struct ggml_tensor * index_q_norm     = nullptr;
+    struct ggml_tensor * index_k_norm     = nullptr;
+    struct ggml_tensor * index_k_pre_norm = nullptr;
 
     struct ggml_tensor * hc_attn_norm   = nullptr;
     struct ggml_tensor * hc_attn_down   = nullptr;

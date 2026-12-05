@@ -2975,6 +2975,9 @@ struct llama_model_qwen3next : public llama_model_base {
 
 struct llama_model_qwen35 : public llama_model_base {
     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    class llm_graph_input_kpool;
+
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
@@ -2983,9 +2986,38 @@ struct llama_model_qwen35 : public llama_model_base {
         graph(const llm_graph_params & params);
     private:
         ggml_tensor * build_layer_attn(
-        llm_graph_input_attn_kv * inp_attn,
+              llm_graph_input_attn_kv * inp_attn,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                            int * sections,
+                            int   il);
+
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+
+        ggml_tensor * build_qsa_sel(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor * kq_mask,
+                            int * sections,
+                            int   il,
+                    ggml_tensor ** out_top_k = nullptr,
+                    ggml_tensor ** out_score = nullptr);
+
+        ggml_tensor * build_attn_qsa(
+              llm_graph_input_attn_kv * inp,
+                llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                    ggml_tensor * sel,
+                    ggml_tensor * top_k,
+                    ggml_tensor * score,
+                        int64_t   n_sel,
+                          float   kq_scale,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
