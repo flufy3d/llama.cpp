@@ -7876,8 +7876,6 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.PQ2_0: (128, 2 + 32),
     GGMLQuantizationType.PTQ1_0: (128, 2 + 24 + 2),
 }
-}
-}
 
 
 # Aliases for backward compatibility.
