@@ -128,6 +128,9 @@ int main(int argc, char ** argv) {
     int n_predict = 0;
     int n_drafted = 0;
     int n_accept  = 0;
+    int n_draft_total    = 0;
+    int n_accept_total   = 0;
+    int n_partial_steps  = 0;
 
     // used to determine end of generation
     bool has_eos = false;
@@ -273,6 +276,8 @@ int main(int argc, char ** argv) {
         batch_tgt.clear();
         batch_tgt.add(id_last, n_past++, seq_id, true);
 
+        n_draft_total += (int) draft.size();
+
         // evaluate the target model on [id_last, draft0, draft1, ..., draftN-1]
         {
             for (size_t i = 0; i < draft.size(); ++i) {
@@ -311,11 +316,14 @@ int main(int argc, char ** argv) {
 
         GGML_ASSERT(ids.size() > 0); // there will always be at least one accepted token
 
+        n_accept_total += (int) ids.size() - 1;
+
         // check for partial draft acceptance:
         // if the context doesn't support partial sequence removal, restore the checkpoint
         // and make the accepted tokens the new partial draft for the next iteration
         if (use_ckpt_tgt && ids.size() - 1 < n_draft) {
             LOG_DBG("partial acceptance: %zu < %zu, restoring checkpoint\n", ids.size() - 1, n_draft);
+            n_partial_steps++;
 
             draft = std::move(ids);
 
@@ -413,6 +421,11 @@ int main(int argc, char ** argv) {
         LOG_INF("steps = %d\n", (int) step_times.size());
         LOG_INF("median_step = %.4f s\n", median_step);
         LOG_INF("committed_per_step = %.3f\n", (double) n_predict / step_times.size());
+        LOG_INF("drafts_total = %d\n", n_draft_total);
+        LOG_INF("drafts_per_step = %.3f\n", (double) n_draft_total / step_times.size());
+        LOG_INF("accepted_total = %d\n", n_accept_total);
+        LOG_INF("accepted_per_step = %.3f\n", (double) n_accept_total / step_times.size());
+        LOG_INF("partial_steps = %d\n", n_partial_steps);
     }
 
     LOG_INF("gen_tok = %d\n", (int) gen_ids.size());
