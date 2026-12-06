@@ -14,6 +14,12 @@
 #include <vector>
 #include <utility>
 
+#if defined(_WIN32)
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -39,6 +45,9 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
+    params.warmup = false;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
     llama_model * model_tgt = NULL;
 
     llama_context * ctx_tgt = NULL;
@@ -54,7 +63,11 @@ int main(int argc, char ** argv) {
     // load the draft model (if any) - this also creates the MTP draft context when MTP speculation is enabled
     common_speculative_init_result_ptr spec_init;
 
+    const char * qsa_load_state = getenv("QSA_LOAD_STATE");
+
     {
+        // create the MTP draft context before loading a target state: creating it afterwards
+        // changes the logits of the restored target context
         common_params params_dft = common_base_params_to_speculative(params);
 
         spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
@@ -65,9 +78,8 @@ int main(int argc, char ** argv) {
 
     llama_context * ctx_dft = params.speculative.draft.ctx_dft;
 
-    // check if the context supports partial sequence removal
     const bool use_ckpt_tgt = common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
-    const bool use_ckpt_dft = common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    const bool use_ckpt_dft = ctx_dft && common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
     if (use_ckpt_tgt) {
         LOG_INF("speculative decoding will use checkpoints (context does not support partial sequence removal)\n");
@@ -83,10 +95,28 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    if (llama_n_batch(ctx_tgt) < (uint32_t) inp.size()) {
+    if (!qsa_load_state && llama_n_batch(ctx_tgt) < (uint32_t) inp.size()) {
         LOG_ERR("%s: the prompt exceeds the batch size (%d tokens, batch %d)\n", __func__, (int) inp.size(), llama_n_batch(ctx_tgt));
 
         return 1;
+    }
+
+    if (qsa_load_state) {
+        std::vector<llama_token> state_tokens(inp.size());
+        size_t n_state = 0;
+        if (!llama_state_load_file(ctx_tgt, qsa_load_state, state_tokens.data(), state_tokens.size(), &n_state)) {
+            LOG_ERR("%s: failed to load state '%s'\n", __func__, qsa_load_state);
+            return 1;
+        }
+        LOG_INF("%s: loaded state '%s' with %zu tokens\n", __func__, qsa_load_state, n_state);
+        LOG_INF("%s: ctx=%u batch=%u ubatch=%u\n", __func__, llama_n_ctx(ctx_tgt), llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt));
+        LOG_INF("%s: target pos_max=%d, prompt=%d\n", __func__,
+                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), 0),
+                (int) inp.size() - 1);
+        if (n_state != inp.size() - 1 && n_state != inp.size()) {
+            LOG_ERR("%s: state has %zu tokens, expected %d or %d\n", __func__, n_state, (int) inp.size() - 1, (int) inp.size());
+            return 1;
+        }
     }
 
     LOG("\n\n");
@@ -117,19 +147,24 @@ int main(int argc, char ** argv) {
     const auto & params_spec = params.speculative;
 
     struct common_speculative * spec = nullptr;
-    try {
-        spec = common_speculative_init(params.speculative, 1);
-    } catch (const std::exception & e) {
-        LOG_ERR("%s: %s\n", __func__, e.what());
-    }
+    const bool spec_enabled = std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+            [](const common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
 
-    if (spec == nullptr) {
-        LOG_ERR("%s", "failed to initialize speculative decoding\n");
-        return 1;
+    if (spec_enabled) {
+        try {
+            spec = common_speculative_init(params.speculative, 1);
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: %s\n", __func__, e.what());
+        }
+
+        if (spec == nullptr) {
+            LOG_ERR("%s", "failed to initialize speculative decoding\n");
+            return 1;
+        }
     }
 
     // eval the prompt on the target and feed it to the speculative implementation(s)
-    {
+    if (qsa_load_state == nullptr) {
         common_batch batch_prompt(ctx_tgt);
         for (size_t i = 0; i < inp.size() - 1; ++i) {
             batch_prompt.add(inp[i], i, seq_id, false);
@@ -137,7 +172,7 @@ int main(int argc, char ** argv) {
 
         llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get());
 
-        if (!common_speculative_process(spec, batch_prompt)) {
+        if (spec && !common_speculative_process(spec, batch_prompt)) {
             LOG_ERR("%s", "failed to process speculative prompt\n");
             return 1;
         }
@@ -145,6 +180,7 @@ int main(int argc, char ** argv) {
 
     // note: keep the last token separate!
     llama_token id_last = inp.back();
+    LOG_INF("%s: id_last=%d n_past=%d n_inp=%d\n", __func__, id_last, (int) inp.size() - 1, (int) inp.size());
 
     // all tokens currently in the target context
     llama_tokens prompt_tgt(inp.begin(), inp.end() - 1);
@@ -152,7 +188,9 @@ int main(int argc, char ** argv) {
 
     int n_past = inp.size() - 1;
 
-    common_speculative_begin(spec, seq_id, prompt_tgt);
+    if (spec) {
+        common_speculative_begin(spec, seq_id, prompt_tgt);
+    }
 
     common_batch batch_tgt(ctx_tgt);
 
@@ -164,7 +202,11 @@ int main(int argc, char ** argv) {
 
     const auto t_dec_start = ggml_time_us();
 
+    std::vector<int64_t> step_times;
+    std::vector<llama_token> gen_ids;
+
     while (true) {
+        const auto t_step = ggml_time_us();
         // generate or reuse draft tokens
         //
         // this is the most important part of the speculation. the more probable tokens that are provided here
@@ -172,7 +214,7 @@ int main(int argc, char ** argv) {
         // offloaded to a remote device. it doesn't even have to be based on an LLM. instead, it can provide tokens
         // from a cache or lookup tables.
         //
-        if (draft.empty()) {
+        if (spec && draft.empty()) {
             ckpt.update_pos(
                     prompt_tgt.size(),
                     llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), seq_id),
@@ -200,6 +242,10 @@ int main(int argc, char ** argv) {
             };
             common_speculative_draft(spec);
 
+            if ((int) draft.size() > n_draft_max) {
+                draft.resize(n_draft_max);
+            }
+
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
             if (!draft.empty()) {
@@ -216,7 +262,7 @@ int main(int argc, char ** argv) {
 
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
             }
-        } else {
+        } else if (spec) {
             // we have a previous (partial) draft to reuse from checkpoint restoration
             if (use_ckpt_tgt) {
                 GGML_ASSERT(!ckpt.empty());
@@ -238,7 +284,7 @@ int main(int argc, char ** argv) {
         }
 
         // feed the batch to the speculative implementation(s) - this drives the draft model, MTP, Eagle3, etc.
-        if (!common_speculative_process(spec, batch_tgt)) {
+        if (spec && !common_speculative_process(spec, batch_tgt)) {
             LOG_ERR("%s", "failed to process speculative batch\n");
             break;
         }
@@ -290,10 +336,13 @@ int main(int argc, char ** argv) {
 
             n_past = (int) prompt_tgt.size();
 
+            step_times.push_back(ggml_time_us() - t_step);
             continue;
         }
 
-        common_speculative_accept(spec, seq_id, ids.size() - 1);
+        if (spec) {
+            common_speculative_accept(spec, seq_id, ids.size() - 1);
+        }
 
         // full acceptance: consume the draft and commit accepted tokens
         n_past    += ids.size() - 1;
@@ -310,6 +359,7 @@ int main(int argc, char ** argv) {
             prompt_tgt.push_back(id_last);
 
             id_last = ids[i];
+            gen_ids.push_back(id_last);
 
             if (llama_vocab_is_eog(vocab, id_last)) {
                 has_eos = true;
@@ -340,9 +390,11 @@ int main(int argc, char ** argv) {
             }
         }
 
-        if ((params.n_predict >= 0 && n_predict > params.n_predict) || has_eos) {
+        if ((params.n_predict >= 0 && n_predict >= params.n_predict) || has_eos) {
+            step_times.push_back(ggml_time_us() - t_step);
             break;
         }
+        step_times.push_back(ggml_time_us() - t_step);
     }
 
     auto t_dec_end = ggml_time_us();
@@ -354,23 +406,66 @@ int main(int argc, char ** argv) {
     LOG_INF("encoded %4d tokens in %8.3f seconds, speed: %8.3f t/s\n", n_input,   (t_enc_end - t_enc_start) / 1e6f, inp.size() / ((t_enc_end - t_enc_start) / 1e6f));
     LOG_INF("decoded %4d tokens in %8.3f seconds, speed: %8.3f t/s\n", n_predict, (t_dec_end - t_dec_start) / 1e6f, n_predict  / ((t_dec_end - t_dec_start) / 1e6f));
 
+    if (!step_times.empty()) {
+        std::vector<int64_t> sorted = step_times;
+        std::sort(sorted.begin(), sorted.end());
+        const double median_step = sorted[sorted.size()/2] / 1e6;
+        LOG_INF("steps = %d\n", (int) step_times.size());
+        LOG_INF("median_step = %.4f s\n", median_step);
+        LOG_INF("committed_per_step = %.3f\n", (double) n_predict / step_times.size());
+    }
+
+    LOG_INF("gen_tok = %d\n", (int) gen_ids.size());
+
+    {
+        std::string ids_str;
+        for (auto id : gen_ids) {
+            ids_str += std::to_string(id) + " ";
+        }
+        LOG_INF("TOKENS %s\n", ids_str.c_str());
+
+        const char * ids_out = getenv("QSA_IDS_OUT");
+        if (ids_out) {
+            FILE * f = fopen(ids_out, "w");
+            if (f) {
+                fprintf(f, "%s\n", ids_str.c_str());
+                fclose(f);
+            }
+        }
+    }
+
+#if defined(_WIN32)
+    {
+        PROCESS_MEMORY_COUNTERS pmc;
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            LOG_INF("peak_ram_mib = %.1f\n", pmc.PeakWorkingSetSize / (1024.0*1024.0));
+        }
+    }
+#endif
+
     LOG_INF("\n");
     LOG_INF("n_draft   = %d\n", params_spec.draft.n_max);
     LOG_INF("n_predict = %d\n", n_predict);
     LOG_INF("n_drafted = %d\n", n_drafted);
     LOG_INF("n_accept  = %d\n", n_accept);
-    LOG_INF("accept    = %.3f%%\n", 100.0f * n_accept / n_drafted);
+    if (n_drafted > 0) {
+        LOG_INF("accept    = %.3f%%\n", 100.0f * n_accept / n_drafted);
+    }
 
     LOG_INF("\n");
     LOG_INF("draft:\n\n");
-    common_speculative_print_stats(spec);
+    if (spec) {
+        common_speculative_print_stats(spec);
+    }
 
     LOG_INF("\n");
     LOG_INF("target:\n\n");
     common_perf_print(ctx_tgt, smpl.get());
 
 
-    common_speculative_free(spec);
+    if (spec) {
+        common_speculative_free(spec);
+    }
 
     llama_backend_free();
 
