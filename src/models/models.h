@@ -3005,7 +3005,9 @@ struct llama_model_qwen35 : public llama_model_base {
                             int * sections,
                             int   il,
                     ggml_tensor ** out_top_k = nullptr,
-                    ggml_tensor ** out_score = nullptr);
+                    ggml_tensor ** out_score = nullptr,
+                    ggml_tensor ** out_kv_rows = nullptr,
+                    ggml_tensor ** out_sel_mask = nullptr);
 
         ggml_tensor * build_attn_qsa(
               llm_graph_input_attn_kv * inp,
@@ -3014,6 +3016,8 @@ struct llama_model_qwen35 : public llama_model_base {
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
+                    ggml_tensor * kv_rows,
+                    ggml_tensor * sel_mask,
                     ggml_tensor * top_k,
                     ggml_tensor * score,
                         int64_t   n_sel,

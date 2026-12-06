@@ -556,7 +556,9 @@ ggml_tensor * llama_model_qwen35::graph::build_qsa_sel(
         int *                                   sections,
         int                                     il,
         ggml_tensor **                          out_top_k,
-        ggml_tensor **                          out_score) {
+        ggml_tensor **                          out_score,
+        ggml_tensor **                          out_kv_rows,
+        ggml_tensor **                          out_sel_mask) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -628,26 +630,70 @@ ggml_tensor * llama_model_qwen35::graph::build_qsa_sel(
         return nullptr;
     }
 
+    static const bool cpu_sparse_env = [] {
+        const char * e = getenv("LLAMA_QSA_CPU_SPARSE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    // decode-only: the CPU FA kernel can read K/V through a compact row list, so skip the dense mask
+    const bool cpu_sparse = cpu_sparse_env && cparams.flash_attn && n_tokens == 1 &&
+        mctx_hyb->get_n_stream() == 1 && inp_kpool->n_sel < (uint32_t) inp_kpool->n_kv &&
+        out_kv_rows != nullptr && out_sel_mask != nullptr &&
+        ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_GPU;
+
+    const int64_t n_kv = inp_kpool->n_kv;
+
+    ggml_tensor * sel_idx = nullptr;
+    ggml_tensor * live    = nullptr;
+    int64_t       n_sel   = inp_kpool->n_sel;
+
+    if (cpu_sparse || !cparams.fused_top_k_mask) {
+        sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+                ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens));
+        sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
+        sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->extra_idxs, 0);
+        n_sel = sel_idx->ne[0];
+        GGML_ASSERT(n_sel == inp_kpool->n_sel);
+
+        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
+        ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+        live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+        ggml_tensor * live_extra = ggml_cast(ctx0, inp_kpool->extra_idxs, GGML_TYPE_F32);
+        live_extra = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_extra, -1.0f, (float) n_kv), 0.0f, 1.0f);
+        live = ggml_concat(ctx0, live_pool, live_extra, 0);
+    }
+
+    if (cpu_sparse) {
+        // the K/V row list has no sentinel, so map dead slots to the last cell and mask them
+        ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
+        idx_f = ggml_scale_bias(ctx0, idx_f, 1.0f, -(float) (n_kv - 1));
+        idx_f = ggml_mul(ctx0, idx_f, live);
+        idx_f = ggml_scale_bias(ctx0, idx_f, 1.0f, (float) (n_kv - 1));
+        idx_f = ggml_clamp(ctx0, idx_f, 0.0f, (float) (n_kv - 1));
+        *out_kv_rows = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);
+        // live -> 0, dead -> -1e30 -> -inf when cast to F16
+        *out_sel_mask = ggml_cast(ctx0, ggml_scale_bias(ctx0, live, 1e30f, -1e30f), GGML_TYPE_F16);
+        cb(*out_kv_rows, "indexer_kv_rows", il);
+        cb(*out_sel_mask, "indexer_kv_mask", il);
+
+        static bool logged = false;
+        if (!logged) {
+            LLAMA_LOG_INFO("%s: QSA CPU sparse decode, n_sel = %d\n", __func__, (int) n_sel);
+            logged = true;
+        }
+        return nullptr;
+    }
+
     if (cparams.fused_top_k_mask) {
         const ggml_type type_mask = kq_mask->type;
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->extra_idxs->ne[0] == inp_kpool->n_sel);
-        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, n_kv), 0.0f);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->extra_idxs);
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
         return sel;
     }
 
-    ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
-            ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens));
-    sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
-    sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->extra_idxs, 0);
-    const int64_t n_sel = sel_idx->ne[0];
-    GGML_ASSERT(n_sel == inp_kpool->n_sel);
-
     ggml_build_forward_expand(gf, sel_idx);
-
-    const int64_t n_kv = inp_kpool->n_kv;
 
     ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);
     mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
@@ -658,13 +704,6 @@ ggml_tensor * llama_model_qwen35::graph::build_qsa_sel(
     zeros = ggml_fill(ctx0, zeros, 0.0f);
     zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
     zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
-
-    ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
-    ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
-    live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
-    ggml_tensor * live_extra = ggml_cast(ctx0, inp_kpool->extra_idxs, GGML_TYPE_F32);
-    live_extra = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_extra, -1.0f, (float) n_kv), 0.0f, 1.0f);
-    ggml_tensor * live = ggml_concat(ctx0, live_pool, live_extra, 0);
 
     ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));
     ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
@@ -690,6 +729,8 @@ ggml_tensor * llama_model_qwen35::graph::build_attn_qsa(
         ggml_tensor *             k_cur,
         ggml_tensor *             v_cur,
         ggml_tensor *             sel,
+        ggml_tensor *             kv_rows,
+        ggml_tensor *             sel_mask,
         ggml_tensor *             top_k,
         ggml_tensor *             score,
         int64_t                   n_sel,
@@ -768,6 +809,20 @@ ggml_tensor * llama_model_qwen35::graph::build_attn_qsa(
         return cur;
     }
 
+    if (kv_rows != nullptr) {
+        GGML_ASSERT(sel == nullptr && sel_mask != nullptr);
+        GGML_ASSERT(n_tokens == 1);
+        ggml_tensor * cur = build_attn_mha(q_cur, k, v, sel_mask, kv_rows, nullptr, nullptr, nullptr, nullptr,
+                n_sel, kq_scale, il, inp->mctx->get_k_scale(il), inp->mctx->get_v_scale(il));
+        cb(cur, "kqv_out", il);
+
+        if (inp->self_v_rot[il]) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+        }
+
+        return cur;
+    }
+
     const int64_t n_stream = k->ne[3];
     GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
@@ -796,9 +851,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
-    ggml_tensor * top_k = nullptr;
-    ggml_tensor * score = nullptr;
-    ggml_tensor * sel   = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->self_attn_mask.raw, sections, il, &top_k, &score) : nullptr;
+    ggml_tensor * top_k    = nullptr;
+    ggml_tensor * score    = nullptr;
+    ggml_tensor * kv_rows  = nullptr;
+    ggml_tensor * sel_mask = nullptr;
+    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->self_attn_mask.raw, sections, il,
+            &top_k, &score, &kv_rows, &sel_mask) : nullptr;
 
     // Order: joint QG projection, QG split, Q norm, KV projection, K norm, RoPE, attention
 
@@ -847,7 +905,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     if (sel != nullptr || top_k != nullptr) {
-        cur = build_attn_qsa(inp, inp_kpool, Qcur, Kcur, Vcur, sel, top_k, score, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, inp_kpool, Qcur, Kcur, Vcur, sel, kv_rows, sel_mask, top_k, score, inp_kpool->n_sel, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,
