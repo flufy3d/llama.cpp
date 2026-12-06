@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 // ggml_compute_forward_dup
 
@@ -9633,6 +9635,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int ith = params->ith;
     const int nth = params->nth;
 
+    static const bool fa_timing = getenv("LLAMA_QSA_FA_TIMING") != nullptr;
+    const int64_t t_start = fa_timing ? ggml_time_us() : 0;
+
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
 
@@ -9725,6 +9730,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
         }
+    }
+
+    if (fa_timing && ith == 0) {
+        fprintf(stderr, "qsa_fa n_kv_cols=%lld kv_rows=%d nq=%lld nh=%lld us=%lld\n",
+                (long long) n_kv_cols, kv_rows ? 1 : 0, (long long) neq1, (long long) neq2,
+                (long long) (ggml_time_us() - t_start));
     }
 }
 
