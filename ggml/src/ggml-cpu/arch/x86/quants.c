@@ -6,6 +6,7 @@
 #include "simd-mappings.h"
 
 #include "../../quants.h"
+#include "../../ptq1_0-reorder.h"
 #include "../../ggml-cpu-impl.h"
 
 #include <math.h>
@@ -1915,6 +1916,169 @@ void ggml_vec_dot_ptq1_0_q8_0_multi(int n, float * GGML_RESTRICT s, const void *
 #else
     UNUSED(nb);
     ggml_vec_dot_ptq1_0_q8_0_multi_generic(n, s, vx, vy, ncols, stride_y);
+#endif
+}
+
+#if defined(__AVX2__)
+// Multi-column PTQ1_0 x Q8_0 on the reordered copy (see ptq1_0-reorder.h): 32 packed 2-bit trits plus an fp16 scale per 128 weights.
+// The unpack is 3 shifts, 4 masks and 4 subs; the integer dot and the float accumulate are the same as the native multi-column kernel above, so the result matches it bit for bit.
+// Column counts above 8 are split into 8-column calls.
+
+#define PTQ1_0_R_CONSTS() \
+    const __m256i m3   = _mm256_set1_epi8(3); \
+    const __m256i one8 = _mm256_set1_epi8(1)
+
+#define PTQ1_0_R_SCALE(xb) \
+    ggml_fp16_t dh; memcpy(&dh, (xb) + 32, sizeof(dh)); \
+    const float d0 = GGML_CPU_FP16_TO_FP32(dh)
+
+// trits of slot SH in {b, b+32, b+64, b+96}, as signed {-1,0,1}
+#define PTQ1_0_R_SLOT(pk, SH) \
+    _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16((pk), (SH)), m3), one8)
+
+// one 32-value Q8_0 sub-block, K is the slot in the 128-weight group
+#define PTQ1_0_R_SUB(J, ACC, T, K) do { \
+    const block_q8_0 * GGML_RESTRICT yb = (const block_q8_0 *) (ybase + (size_t) (J) * stride_y) + 4 * i + (K); \
+    const __m256 p = _mm256_cvtepi32_ps(ptq1_0_mc_dot((T), _mm256_loadu_si256((const __m256i *) yb->qs))); \
+    ACC = _mm256_fmadd_ps(p, _mm256_set1_ps(d0 * GGML_CPU_FP16_TO_FP32(yb->d)), ACC); \
+} while (0)
+
+#define PTQ1_0_R_COL01(J) do { \
+    PTQ1_0_R_SUB(J, a##J, t0, 0); \
+    PTQ1_0_R_SUB(J, a##J, t1, 1); \
+} while (0)
+
+#define PTQ1_0_R_COL23(J) do { \
+    PTQ1_0_R_SUB(J, a##J, t2, 2); \
+    PTQ1_0_R_SUB(J, a##J, t3, 3); \
+} while (0)
+
+#define PTQ1_0_R_COL(J) do { \
+    PTQ1_0_R_COL01(J); \
+    PTQ1_0_R_COL23(J); \
+} while (0)
+
+// 8 columns, decoded in two halves of the block so that only two trit vectors are live at a time
+static void ptq1_0_q8_0_r_8col(const uint8_t * GGML_RESTRICT x, int nb, const char * GGML_RESTRICT ybase, size_t stride_y, float * GGML_RESTRICT s) {
+    PTQ1_0_R_CONSTS();
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps();
+    __m256 a5 = _mm256_setzero_ps();
+    __m256 a6 = _mm256_setzero_ps();
+    __m256 a7 = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT xb = x + (size_t) i * GGML_PTQ1_0_REORDER_BLOCK_SIZE;
+        const __m256i pk = _mm256_loadu_si256((const __m256i *) xb);
+        PTQ1_0_R_SCALE(xb);
+        const __m256i t0 = PTQ1_0_R_SLOT(pk, 0);
+        const __m256i t1 = PTQ1_0_R_SLOT(pk, 2);
+        PTQ1_0_R_COL01(0);
+        PTQ1_0_R_COL01(1);
+        PTQ1_0_R_COL01(2);
+        PTQ1_0_R_COL01(3);
+        PTQ1_0_R_COL01(4);
+        PTQ1_0_R_COL01(5);
+        PTQ1_0_R_COL01(6);
+        PTQ1_0_R_COL01(7);
+        const __m256i t2 = PTQ1_0_R_SLOT(pk, 4);
+        const __m256i t3 = PTQ1_0_R_SLOT(pk, 6);
+        PTQ1_0_R_COL23(0);
+        PTQ1_0_R_COL23(1);
+        PTQ1_0_R_COL23(2);
+        PTQ1_0_R_COL23(3);
+        PTQ1_0_R_COL23(4);
+        PTQ1_0_R_COL23(5);
+        PTQ1_0_R_COL23(6);
+        PTQ1_0_R_COL23(7);
+    }
+    s[0] = hsum_float_8(a0);
+    s[1] = hsum_float_8(a1);
+    s[2] = hsum_float_8(a2);
+    s[3] = hsum_float_8(a3);
+    s[4] = hsum_float_8(a4);
+    s[5] = hsum_float_8(a5);
+    s[6] = hsum_float_8(a6);
+    s[7] = hsum_float_8(a7);
+}
+
+#define PTQ1_0_R_BODY(NCOL) \
+    PTQ1_0_R_CONSTS(); \
+    __m256 a0 = _mm256_setzero_ps(); \
+    __m256 a1 = _mm256_setzero_ps(); \
+    __m256 a2 = _mm256_setzero_ps(); \
+    __m256 a3 = _mm256_setzero_ps(); \
+    for (int i = 0; i < nb; ++i) { \
+        const uint8_t * GGML_RESTRICT xb = x + (size_t) i * GGML_PTQ1_0_REORDER_BLOCK_SIZE; \
+        const __m256i pk = _mm256_loadu_si256((const __m256i *) xb); \
+        PTQ1_0_R_SCALE(xb); \
+        const __m256i t0 = PTQ1_0_R_SLOT(pk, 0); \
+        const __m256i t1 = PTQ1_0_R_SLOT(pk, 2); \
+        const __m256i t2 = PTQ1_0_R_SLOT(pk, 4); \
+        const __m256i t3 = PTQ1_0_R_SLOT(pk, 6); \
+        PTQ1_0_R_COL(0); \
+        if ((NCOL) > 1) { PTQ1_0_R_COL(1); } \
+        if ((NCOL) > 2) { PTQ1_0_R_COL(2); } \
+        if ((NCOL) > 3) { PTQ1_0_R_COL(3); } \
+    } \
+    s[0] = hsum_float_8(a0); \
+    if ((NCOL) > 1) { s[1] = hsum_float_8(a1); } \
+    if ((NCOL) > 2) { s[2] = hsum_float_8(a2); } \
+    if ((NCOL) > 3) { s[3] = hsum_float_8(a3); }
+
+static void ptq1_0_q8_0_r_4col(const uint8_t * GGML_RESTRICT x, int nb, const char * GGML_RESTRICT ybase, size_t stride_y, float * GGML_RESTRICT s) {
+    PTQ1_0_R_BODY(4)
+}
+
+static void ptq1_0_q8_0_r_2col(const uint8_t * GGML_RESTRICT x, int nb, const char * GGML_RESTRICT ybase, size_t stride_y, float * GGML_RESTRICT s) {
+    PTQ1_0_R_BODY(2)
+}
+
+static void ptq1_0_q8_0_r_1col(const uint8_t * GGML_RESTRICT x, int nb, const char * GGML_RESTRICT ybase, size_t stride_y, float * GGML_RESTRICT s) {
+    PTQ1_0_R_BODY(1)
+}
+
+#undef PTQ1_0_R_BODY
+#undef PTQ1_0_R_SUB
+#undef PTQ1_0_R_COL
+#undef PTQ1_0_R_SLOT
+#undef PTQ1_0_R_SCALE
+#undef PTQ1_0_R_CONSTS
+#endif
+
+void ggml_vec_dot_ptq1_0_q8_0_multi_r(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int ncols, size_t stride_y) {
+    const int nb = n / QK_PTQ1_0;
+
+    assert(n % QK_PTQ1_0 == 0);
+    assert(ncols >= 1 && ncols <= 16);
+
+#if defined(__AVX2__)
+    const uint8_t * x = (const uint8_t *) vx;
+    // processed in register-sized groups of at most 8 columns
+    const char * y = (const char *) vy;
+    int c = 0;
+
+    for (; ncols - c >= 8; c += 8) {
+        ptq1_0_q8_0_r_8col(x, nb, y + (size_t) c * stride_y, stride_y, s + c);
+    }
+    if (ncols - c >= 4) {
+        ptq1_0_q8_0_r_4col(x, nb, y + (size_t) c * stride_y, stride_y, s + c);
+        c += 4;
+    }
+    if (ncols - c >= 2) {
+        ptq1_0_q8_0_r_2col(x, nb, y + (size_t) c * stride_y, stride_y, s + c);
+        c += 2;
+    }
+    if (ncols - c == 1) {
+        ptq1_0_q8_0_r_1col(x, nb, y + (size_t) c * stride_y, stride_y, s + c);
+        c += 1;
+    }
+    assert(c == ncols);
+#else
+    UNUSED(nb);
+    ggml_vec_dot_ptq1_0_q8_0_multi_r_generic(n, s, vx, vy, ncols, stride_y);
 #endif
 }
 

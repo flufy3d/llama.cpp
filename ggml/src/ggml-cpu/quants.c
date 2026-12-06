@@ -6,6 +6,7 @@
 #include "vec.h"
 #include "ggml-quants.h"
 #include "quants.h"
+#include "ptq1_0-reorder.h"
 
 #include "arch-fallback.h"
 
@@ -187,6 +188,54 @@ void ggml_vec_dot_q1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 void ggml_vec_dot_ptq1_0_q8_0_multi_generic(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int ncols, size_t stride_y) {
     for (int c = 0; c < ncols; ++c) {
         ggml_vec_dot_ptq1_0_q8_0_generic(n, &s[c], sizeof(float), vx, 0, (const char *) vy + (size_t) c * stride_y, 0, 1);
+    }
+}
+
+// same for the reordered layout: 32 packed bytes hold the trits of elements {b, b+32, b+64, b+96}
+void ggml_vec_dot_ptq1_0_q8_0_multi_r_generic(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int ncols, size_t stride_y) {
+    const int nb = n / QK_PTQ1_0;
+
+    assert(n % QK_PTQ1_0 == 0);
+    assert(ncols >= 1 && ncols <= 16);
+
+    const uint8_t * GGML_RESTRICT x = vx;
+
+    float sumf[16] = {0};
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT xb = x + (size_t) i * GGML_PTQ1_0_REORDER_BLOCK_SIZE;
+
+        int8_t q[QK_PTQ1_0];
+        for (int b = 0; b < 32; ++b) {
+            q[     b] = (int8_t) ( (xb[b]      ) & 3) - 1;
+            q[32 + b] = (int8_t) ( (xb[b] >> 2) & 3) - 1;
+            q[64 + b] = (int8_t) ( (xb[b] >> 4) & 3) - 1;
+            q[96 + b] = (int8_t) ( (xb[b] >> 6) & 3) - 1;
+        }
+
+        ggml_fp16_t dh;
+        memcpy(&dh, xb + 32, sizeof(dh));
+        const float d0 = GGML_CPU_FP16_TO_FP32(dh);
+
+        for (int c = 0; c < ncols; ++c) {
+            const block_q8_0 * GGML_RESTRICT y = (const block_q8_0 *) ((const char *) vy + (size_t) c * stride_y);
+
+            float sumi = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const block_q8_0 * GGML_RESTRICT yb = &y[i * 4 + k];
+                const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
+                int sumi_block = 0;
+                for (int b = 0; b < 32; ++b) {
+                    sumi_block += (int) q[k * 32 + b] * (int) yb->qs[b];
+                }
+                sumi += d1 * sumi_block;
+            }
+            sumf[c] += d0 * sumi;
+        }
+    }
+
+    for (int c = 0; c < ncols; ++c) {
+        s[c] = sumf[c];
     }
 }
 

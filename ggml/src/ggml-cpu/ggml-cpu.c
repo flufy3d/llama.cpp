@@ -7,6 +7,7 @@
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
 #include "quants.h"
+#include "ptq1_0-reorder.h"
 #include "ggml-threading.h"
 #include "unary-ops.h"
 #include "binary-ops.h"
@@ -1199,14 +1200,207 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+// PTQ1_0 reordered copies for the multi-column kernel.
+//
+// A copy is built on first use in mul_mat and keyed by the tensor data pointer and nbytes. Its rows are repacked in parallel by the worker threads of the graph that first needs the tensor.
+// This is a measurement cache: it lives until process exit and is not tied to the tensor or the backend.
+// A production version must own the copy in the backend buffer, or drop it when the tensor is freed, so that a freed tensor cannot leave a stale entry behind.
+//
+// Entries are immutable once ready and are never evicted. The number of entries and the bytes they hold are capped: a tensor that does not fit keeps using the native kernel, so repeated model loads cannot grow the cache without bound.
+
+#define GGML_PTQ1_0_CACHE_MAX_ENTRIES 512
+#define GGML_PTQ1_0_CACHE_MAX_BYTES   ((size_t) 12 << 30)
+
+struct ggml_ptq1_0_cache_entry {
+    const void * data;
+    size_t       nbytes;
+    int64_t      ne0;
+    int64_t      nrows;
+    size_t       src_row;
+    size_t       dst_row;
+    uint8_t    * reordered;
+    int64_t      t_start;
+    bool         ready;
+    const struct ggml_threadpool * owner;
+};
+
+static struct {
+    struct ggml_ptq1_0_cache_entry entries[GGML_PTQ1_0_CACHE_MAX_ENTRIES];
+    int          n;
+    size_t       bytes;
+    int64_t      us;
+    bool         init;
+    bool         debug;
+    bool         enabled;
+    ggml_mutex_t mutex;
+} g_ptq1_0_cache;
+
+static void ggml_ptq1_0_cache_free(void) {
+    for (int i = 0; i < g_ptq1_0_cache.n; ++i) {
+        free(g_ptq1_0_cache.entries[i].reordered);
+        g_ptq1_0_cache.entries[i].reordered = NULL;
+    }
+    if (g_ptq1_0_cache.n > 0) {
+        // the log callback is already gone when atexit handlers run under llama-cli
+        fprintf(stderr, "ptq1_0: %d reordered tensors, %.2f MiB, repacked in %.2f s\n",
+                g_ptq1_0_cache.n, (double) g_ptq1_0_cache.bytes / (1024.0 * 1024.0),
+                (double) g_ptq1_0_cache.us / 1e6);
+    }
+    g_ptq1_0_cache.n     = 0;
+    g_ptq1_0_cache.bytes = 0;
+    g_ptq1_0_cache.us    = 0;
+}
+
+static void ggml_ptq1_0_cache_init(void) {
+    if (g_ptq1_0_cache.init) {
+        return;
+    }
+    ggml_mutex_init(&g_ptq1_0_cache.mutex);
+    // GGML_PTQ1_0_DEBUG logs the repacked tensors, GGML_PTQ1_0_REORDER=0 keeps the native kernel (for A/B runs)
+    g_ptq1_0_cache.debug = getenv("GGML_PTQ1_0_DEBUG") != NULL;
+    const char * env = getenv("GGML_PTQ1_0_REORDER");
+    g_ptq1_0_cache.enabled = env == NULL || atoi(env) != 0;
+    g_ptq1_0_cache.init = true;
+    atexit(ggml_ptq1_0_cache_free);
+}
+
+static void ggml_ptq1_0_reorder_row(const uint8_t * src, uint8_t * dst, int64_t nblocks) {
+    for (int64_t b = 0; b < nblocks; ++b) {
+        ggml_ptq1_0_reorder_block(src + (size_t) b * 28, dst + (size_t) b * GGML_PTQ1_0_REORDER_BLOCK_SIZE);
+    }
+}
+
+static bool ggml_ptq1_0_debug(void) {
+    return g_ptq1_0_cache.debug;
+}
+
+// Returns the reordered base of src0, or NULL when the tensor is not cached or is not laid out as consecutive rows.
+// Every thread of the calling graph must reach this function: the first graph to need a tensor repacks it cooperatively and then waits at a threadpool barrier.
+static const uint8_t * ggml_ptq1_0_reordered(const struct ggml_tensor * src0, const struct ggml_compute_params * params) {
+    ggml_ptq1_0_cache_init();
+
+    if (!g_ptq1_0_cache.enabled) {
+        return NULL;
+    }
+    if (src0->ne[0] % QK_PTQ1_0 != 0) {
+        if (ggml_ptq1_0_debug()) {
+            GGML_LOG_INFO("ptq1_0: skip %s, ne0 %" PRId64 " is not a multiple of %d\n", src0->name, src0->ne[0], QK_PTQ1_0);
+        }
+        return NULL;
+    }
+    const size_t src_row = ggml_row_size(src0->type, src0->ne[0]);
+    if (src0->nb[0] != ggml_type_size(src0->type) || src0->nb[1] != src_row ||
+        src0->nb[2] != (size_t) src0->ne[1] * src_row ||
+        src0->nb[3] != (size_t) src0->ne[2] * src0->nb[2]) {
+        if (ggml_ptq1_0_debug()) {
+            GGML_LOG_INFO("ptq1_0: skip %s, unexpected strides %zu %zu %zu %zu\n", src0->name, src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3]);
+        }
+        return NULL;
+    }
+
+    const int64_t nblocks = src0->ne[0] / QK_PTQ1_0;
+    const int64_t nrows   = src0->ne[1] * src0->ne[2] * src0->ne[3];
+    const size_t  dst_row = (size_t) nblocks * GGML_PTQ1_0_REORDER_BLOCK_SIZE;
+    const size_t  nbytes  = ggml_nbytes(src0);
+
+    struct ggml_ptq1_0_cache_entry * e = NULL;
+    bool fill  = false;
+    bool ready = false;
+
+    ggml_mutex_lock(&g_ptq1_0_cache.mutex);
+    for (int i = 0; i < g_ptq1_0_cache.n; ++i) {
+        if (g_ptq1_0_cache.entries[i].data == src0->data &&
+            g_ptq1_0_cache.entries[i].nbytes == nbytes &&
+            g_ptq1_0_cache.entries[i].ne0 == src0->ne[0]) {
+            e = &g_ptq1_0_cache.entries[i];
+            break;
+        }
+    }
+    if (e == NULL) {
+        const size_t need = (size_t) nrows * dst_row;
+        if (g_ptq1_0_cache.n >= GGML_PTQ1_0_CACHE_MAX_ENTRIES ||
+            g_ptq1_0_cache.bytes + need > GGML_PTQ1_0_CACHE_MAX_BYTES) {
+            if (ggml_ptq1_0_debug()) {
+                GGML_LOG_INFO("ptq1_0: skip %s, cache full (%d entries, %.2f MiB)\n",
+                        src0->name, g_ptq1_0_cache.n, (double) g_ptq1_0_cache.bytes / (1024.0 * 1024.0));
+            }
+        } else {
+            e = &g_ptq1_0_cache.entries[g_ptq1_0_cache.n];
+            e->reordered = malloc(need);
+            if (e->reordered != NULL) {
+                e->data    = src0->data;
+                e->nbytes  = nbytes;
+                e->ne0     = src0->ne[0];
+                e->nrows   = nrows;
+                e->src_row = src_row;
+                e->dst_row = dst_row;
+                e->t_start = ggml_time_us();
+                e->ready   = false;
+                e->owner   = NULL;
+                g_ptq1_0_cache.n++;
+                g_ptq1_0_cache.bytes += need;
+                if (ggml_ptq1_0_debug()) {
+                    GGML_LOG_INFO("ptq1_0: reorder %s, %" PRId64 " rows x %" PRId64 " weights, %.2f MiB\n",
+                            src0->name, nrows, src0->ne[0], (double) need / (1024.0 * 1024.0));
+                }
+            } else {
+                e = NULL;
+            }
+        }
+    }
+    if (e != NULL) {
+        ready = e->ready;
+        if (!ready && (e->owner == NULL || e->owner == params->threadpool)) {
+            e->owner = params->threadpool;
+            fill = true;
+        }
+    }
+    ggml_mutex_unlock(&g_ptq1_0_cache.mutex);
+
+    if (e == NULL) {
+        return NULL;
+    }
+    if (ready) {
+        return e->reordered;
+    }
+    if (fill) {
+        const uint8_t * src = (const uint8_t *) src0->data;
+        for (int64_t r = params->ith; r < nrows; r += params->nth) {
+            ggml_ptq1_0_reorder_row(src + (size_t) r * src_row, e->reordered + (size_t) r * dst_row, nblocks);
+        }
+        ggml_barrier(params->threadpool);
+        if (params->ith == 0) {
+            ggml_mutex_lock(&g_ptq1_0_cache.mutex);
+            g_ptq1_0_cache.us += ggml_time_us() - e->t_start;
+            e->ready = true;
+            ggml_mutex_unlock(&g_ptq1_0_cache.mutex);
+        }
+        return e->reordered;
+    }
+
+    // another threadpool owns the fill
+    for (;;) {
+        ggml_mutex_lock(&g_ptq1_0_cache.mutex);
+        const bool ready = e->ready;
+        ggml_mutex_unlock(&g_ptq1_0_cache.mutex);
+        if (ready) {
+            break;
+        }
+        ggml_thread_cpu_relax();
+    }
+    return e->reordered;
+}
+
 // PTQ1_0 tile: each src0 row is decoded once and dotted with ncols activation rows.
-// The token block must stay inside one ne1 plane so that the activation rows are
-// uniformly strided; dst_col points at the first token of the block.
+// The token block must stay inside one ne1 plane so that the activation rows are uniformly strided; dst_col points at the first token of the block.
+// src0_r is the reordered copy of src0 (34 bytes per 128 weights) with row stride nb_r, or NULL.
 static void ggml_compute_forward_mul_mat_ptq1_0_multicol(
         int64_t ne00,
         size_t nb01,
         size_t nb1,
         const char * src0_row,
+        const char * src0_r,
+        size_t nb_r,
         const char * src1_col,
         size_t src1_col_stride,
         char * dst_col,
@@ -1214,12 +1408,17 @@ static void ggml_compute_forward_mul_mat_ptq1_0_multicol(
         int64_t ir0_start,
         int64_t ir0_end) {
     GGML_ASSERT(ncols >= 1 && ncols <= 16);
+    GGML_ASSERT((src0_r == NULL) == (nb_r == 0));
 
     for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += 16) {
         const int64_t ir0_stop = MIN(iir0 + 16, ir0_end);
         for (int64_t ir0 = iir0; ir0 < ir0_stop; ++ir0) {
             float tmp[16];
-            ggml_vec_dot_ptq1_0_q8_0_multi((int) ne00, tmp, src0_row + ir0 * nb01, src1_col, (int) ncols, src1_col_stride);
+            if (src0_r != NULL) {
+                ggml_vec_dot_ptq1_0_q8_0_multi_r((int) ne00, tmp, src0_r + ir0 * nb_r, src1_col, (int) ncols, src1_col_stride);
+            } else {
+                ggml_vec_dot_ptq1_0_q8_0_multi((int) ne00, tmp, src0_row + ir0 * nb01, src1_col, (int) ncols, src1_col_stride);
+            }
             for (int64_t ic = 0; ic < ncols; ++ic) {
                 memcpy(dst_col + ic * nb1 + ir0 * sizeof(float), &tmp[ic], sizeof(float));
             }
@@ -1235,7 +1434,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t ir0_start,
     const int64_t ir0_end,
     const int64_t ir1_start,
-    const int64_t ir1_end) {
+    const int64_t ir1_end,
+    const char * src0_r,
+    size_t nb_r) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -1289,13 +1490,15 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
             if (i11 + ncols <= ne1) {
                 const char * src0_row = (const char *) src0->data + i12 / r2 * nb02 + i13 / r3 * nb03;
+                const char * src0_rrow = src0_r == NULL ? NULL :
+                    src0_r + (i12 / r2) * ((size_t) ne01 * nb_r) + (i13 / r3) * ((size_t) ne02 * ne01 * nb_r);
                 const char * src1_col = (const char *) wdata +
                     (src1_cont || src1->type != vec_dot_type
                         ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
                 char * dst_col = (char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3);
 
-                ggml_compute_forward_mul_mat_ptq1_0_multicol(ne00, nb01, nb1, src0_row, src1_col, src1_col_stride, dst_col, ncols, ir0_start, ir0_end);
+                ggml_compute_forward_mul_mat_ptq1_0_multicol(ne00, nb01, nb1, src0_row, src0_rrow, nb_r, src1_col, src1_col_stride, dst_col, ncols, ir0_start, ir0_end);
                 continue;
             }
         }
@@ -1527,6 +1730,16 @@ UseGgmlGemm1:;
 
     ggml_barrier(params->threadpool);
 
+    // PTQ1_0: build the reordered copy the multi-column kernel reads, once per tensor and cooperatively across this thread team
+    const uint8_t * src0_r = NULL;
+    size_t nb_r = 0;
+    if (!params->use_ref && src0->type == GGML_TYPE_PTQ1_0 && ne11 >= 2) {
+        src0_r = ggml_ptq1_0_reordered(src0, params);
+        if (src0_r != NULL) {
+            nb_r = (size_t) (ne00 / QK_PTQ1_0) * GGML_PTQ1_0_REORDER_BLOCK_SIZE;
+        }
+    }
+
 #if GGML_USE_LLAMAFILE
     if (!params->use_ref && src1->type != vec_dot_type) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
@@ -1606,7 +1819,7 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end, (const char *) src0_r, nb_r);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
@@ -4147,6 +4360,8 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
         }
+
+        ggml_ptq1_0_cache_init();
 
         is_first_call = false;
     }
