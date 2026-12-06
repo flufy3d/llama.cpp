@@ -2172,8 +2172,36 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     uint32_t hadamard_version = 0;
+    const bool has_hadamard_version = ml.get_key(LLM_KV_PRISM_HADAMARD_VERSION, hadamard_version, false);
     ml.get_key(LLM_KV_PRISM_HADAMARD_TIED_OUTPUT, hdmd.tied_output, false);
-    if (ml.get_key(LLM_KV_PRISM_HADAMARD_VERSION, hadamard_version, false)) {
+
+    // Qwen4 MoTE writes only prism.hadamard.block_size: the routed expert weights
+    // are folded with an identity-sign normalized Hadamard and no per-weight
+    // metadata. awzeal_qwen4_gguf.cu rotates the MoE input and the SwiGLU
+    // activation with FWHT-512 before the expert GEMVs, so register exactly the
+    // three routed expert weights of every layer and nothing else.
+    if (arch == LLM_ARCH_QWEN4EXP && !has_hadamard_version) {
+        uint32_t block_size = 0;
+        if (!ml.get_key(LLM_KV_PRISM_HADAMARD_BLOCK_SIZE, block_size, false)) {
+            return;
+        }
+        if (block_size != 512) {
+            throw std::runtime_error(format("qwen4exp: unsupported prism.hadamard.block_size: %u", block_size));
+        }
+        // this runs before load_arch_hparams, so hparams.n_layer() is still zero
+        uint32_t n_layer = 0;
+        ml.get_key(LLM_KV_BLOCK_COUNT, n_layer);
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            for (const char * kind : { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" }) {
+                hdmd.weight_blocks.emplace(format("blk.%u.%s.weight", il, kind), block_size);
+            }
+        }
+        LLAMA_LOG_INFO("%s: qwen4exp implicit Hadamard: %u expert weights at block %u\n",
+                __func__, n_layer * 3, block_size);
+        return;
+    }
+
+    if (has_hadamard_version) {
         if (hadamard_version != 1 && hadamard_version != 2) {
             throw std::runtime_error(format("unsupported prism.hadamard.version: %u", hadamard_version));
         }
@@ -2261,6 +2289,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            case LLM_ARCH_QWEN4EXP:
                 break;
             default:
                 throw std::runtime_error(format(
