@@ -558,9 +558,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 GGML_LOG_ERROR("%s: key %" PRIi64 " contains a NUL byte\n", __func__, i);
                 ok = false;
             }
-            if (ok && !seen_keys.insert(key).second) {
-                GGML_LOG_ERROR("%s: duplicate key '%s' for KV pair %" PRIi64 "\n", __func__, key.c_str(), i);
-                ok = false;
+            // The GGUF spec requires unique keys, but some community releases
+            // (AitherZeal-35B v2) repeat a key with an identical value. Keep the
+            // first occurrence and drop the duplicate instead of rejecting the
+            // whole file; the value still has to be read to stay aligned.
+            const bool duplicate = ok && !seen_keys.insert(key).second;
+            if (duplicate) {
+                GGML_LOG_WARN("%s: duplicate key '%s' for KV pair %" PRIi64 ", keeping the first occurrence\n", __func__, key.c_str(), i);
             }
             if (!ok) {
                 break;
@@ -596,6 +600,10 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                         ok = false;
                     } break;
             }
+
+            if (duplicate && ok) {
+                ctx->kv.pop_back();
+            }
         }
 
         if (!ok) {
@@ -603,7 +611,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             gguf_free(ctx);
             return nullptr;
         }
-        GGML_ASSERT(int64_t(ctx->kv.size()) == n_kv);
+        GGML_ASSERT(int64_t(ctx->kv.size()) <= n_kv);
 
         const int alignment_idx = gguf_find_key(ctx, GGUF_KEY_GENERAL_ALIGNMENT);
         if (alignment_idx != -1 && gguf_get_kv_type(ctx, alignment_idx) != GGUF_TYPE_UINT32) {
