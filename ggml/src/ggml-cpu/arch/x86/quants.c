@@ -1705,6 +1705,219 @@ void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 }
 
+#if defined(__AVX2__)
+// Multi-column PTQ1_0 x Q8_0. The block is decoded once and then dotted with several activation
+// rows, so a weight row is read once per token block instead of once per token. The accumulators
+// have to stay in registers across the block loop, which is why the column count is fixed per
+// helper and the public entry splits ncols into 8/4/2/1 groups. The decode below is a copy of the
+// single-row AVX2 helpers; those live in a different preprocessor branch on AVX-512 builds.
+
+// per-byte x*c mod 256, c is the same for both bytes of each 16-bit lane
+static inline __m256i ptq1_0_mc_mul_u8(__m256i x, __m256i c) {
+    const __m256i lo = _mm256_and_si256(_mm256_mullo_epi16(x, c), _mm256_set1_epi16(0x00FF));
+    const __m256i hi = _mm256_mullo_epi16(_mm256_and_si256(x, _mm256_set1_epi16((short) 0xFF00)), c);
+    return _mm256_or_si256(lo, hi);
+}
+
+// trit (3*v)>>8 in {0,1,2}
+static inline __m256i ptq1_0_mc_trit(__m256i v) {
+    const __m256i vs = _mm256_xor_si256(v, _mm256_set1_epi8((char) 0x80));
+    const __m256i m1 = _mm256_cmpgt_epi8(vs, _mm256_set1_epi8((char) (85 ^ 0x80)));
+    const __m256i m2 = _mm256_cmpgt_epi8(vs, _mm256_set1_epi8((char) (170 ^ 0x80)));
+    return _mm256_sub_epi8(_mm256_setzero_si256(), _mm256_add_epi8(m1, m2));
+}
+
+// sum(t*y) in 8 int32 lanes, t is the signed trit {-1,0,1}: one maddubs less than
+// subtracting maddubs(1, y) from maddubs(trit, y)
+static inline __m256i ptq1_0_mc_dot(__m256i t, __m256i y) {
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), _mm256_sign_epi8(y, t)), _mm256_set1_epi16(1));
+}
+
+#define PTQ1_0_MC_CONSTS() \
+    const __m256i c0 = _mm256_setr_epi16( 1,  1,  1,  1,  1,  1,  1,  1,  3,  3,  3,  3,  3,  3,  3,  3); \
+    const __m256i c1 = _mm256_setr_epi16( 9,  9,  9,  9,  9,  9,  9,  9, 27, 27, 27, 27, 27, 27, 27, 27); \
+    const __m256i c2 = _mm256_setr_epi16(81, 81, 81, 81, 81, 81, 81, 81,  1,  1,  1,  1,  3,  3,  3,  3); \
+    const __m256i c3 = _mm256_setr_epi16( 9,  9,  9,  9, 27, 27, 27, 27, 81, 81, 81, 81,  1,  3,  9, 27); \
+    const __m256i sh2 = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, \
+                                         4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11); \
+    const __m256i sh3 = _mm256_setr_epi8(4, 5, 6, 7, 8, 9, 10, 11, 4, 5, 6, 7, 8, 9, 10, 11, \
+                                         4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13)
+
+// decode the trits straight into their signed form {-1,0,1}
+#define PTQ1_0_MC_DECODE(xb, t0, t1, t2, t3) do { \
+    const __m128i a = _mm_loadu_si128((const __m128i *) (xb)); \
+    const __m128i b = _mm_loadu_si128((const __m128i *) ((xb) + 12)); \
+    const __m256i aa = _mm256_broadcastsi128_si256(a); \
+    const __m256i ab = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1), sh2); \
+    const __m256i bb = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(b), sh3); \
+    const __m256i one = _mm256_set1_epi8(1); \
+    t0 = _mm256_sub_epi8(ptq1_0_mc_trit(ptq1_0_mc_mul_u8(aa, c0)), one); \
+    t1 = _mm256_sub_epi8(ptq1_0_mc_trit(ptq1_0_mc_mul_u8(aa, c1)), one); \
+    t2 = _mm256_sub_epi8(ptq1_0_mc_trit(ptq1_0_mc_mul_u8(ab, c2)), one); \
+    t3 = _mm256_sub_epi8(ptq1_0_mc_trit(ptq1_0_mc_mul_u8(bb, c3)), one); \
+} while (0)
+
+// one 32-value sub-block of a column, K is the sub-block index in the 128-weight block
+#define PTQ1_0_MC_SUB(J, ACC, T, K) do { \
+    const block_q8_0 * GGML_RESTRICT yb = (const block_q8_0 *) (ybase + (size_t) (J) * stride_y) + 4 * i + (K); \
+    const __m256 p = _mm256_cvtepi32_ps(ptq1_0_mc_dot(T, _mm256_loadu_si256((const __m256i *) yb->qs))); \
+    ACC = _mm256_fmadd_ps(p, _mm256_set1_ps(d0 * GGML_CPU_FP16_TO_FP32(yb->d)), ACC); \
+} while (0)
+
+// one column of the block: four 32-value Q8_0 sub-blocks, each with its own scale
+#define PTQ1_0_MC_COL(J, ACC) do { \
+    PTQ1_0_MC_SUB(J, ACC, t0, 0); \
+    PTQ1_0_MC_SUB(J, ACC, t1, 1); \
+    PTQ1_0_MC_SUB(J, ACC, t2, 2); \
+    PTQ1_0_MC_SUB(J, ACC, t3, 3); \
+} while (0)
+
+static void ptq1_0_q8_0_4col(const block_ptq1_0 * GGML_RESTRICT x, int nb, const char * GGML_RESTRICT ybase, size_t stride_y, float * GGML_RESTRICT s) {
+    PTQ1_0_MC_CONSTS();
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT xb = (const uint8_t *) &x[i];
+        __m256i t0, t1, t2, t3;
+        PTQ1_0_MC_DECODE(xb, t0, t1, t2, t3);
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        PTQ1_0_MC_COL(0, a0);
+        PTQ1_0_MC_COL(1, a1);
+        PTQ1_0_MC_COL(2, a2);
+        PTQ1_0_MC_COL(3, a3);
+    }
+    s[0] = hsum_float_8(a0);
+    s[1] = hsum_float_8(a1);
+    s[2] = hsum_float_8(a2);
+    s[3] = hsum_float_8(a3);
+}
+
+// 8 columns, decoded in two halves of the block so that only two trit vectors are live at a time
+static void ptq1_0_q8_0_8col(const block_ptq1_0 * GGML_RESTRICT x, int nb, const char * GGML_RESTRICT ybase, size_t stride_y, float * GGML_RESTRICT s) {
+    PTQ1_0_MC_CONSTS();
+    const __m256i one = _mm256_set1_epi8(1);
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps();
+    __m256 a5 = _mm256_setzero_ps();
+    __m256 a6 = _mm256_setzero_ps();
+    __m256 a7 = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT xb = (const uint8_t *) &x[i];
+        const __m128i a = _mm_loadu_si128((const __m128i *) xb);
+        const __m128i b = _mm_loadu_si128((const __m128i *) (xb + 12));
+        const __m256i aa = _mm256_broadcastsi128_si256(a);
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const __m256i t0 = _mm256_sub_epi8(ptq1_0_mc_trit(ptq1_0_mc_mul_u8(aa, c0)), one);
+        const __m256i t1 = _mm256_sub_epi8(ptq1_0_mc_trit(ptq1_0_mc_mul_u8(aa, c1)), one);
+        PTQ1_0_MC_SUB(0, a0, t0, 0);
+        PTQ1_0_MC_SUB(1, a1, t0, 0);
+        PTQ1_0_MC_SUB(2, a2, t0, 0);
+        PTQ1_0_MC_SUB(3, a3, t0, 0);
+        PTQ1_0_MC_SUB(4, a4, t0, 0);
+        PTQ1_0_MC_SUB(5, a5, t0, 0);
+        PTQ1_0_MC_SUB(6, a6, t0, 0);
+        PTQ1_0_MC_SUB(7, a7, t0, 0);
+        PTQ1_0_MC_SUB(0, a0, t1, 1);
+        PTQ1_0_MC_SUB(1, a1, t1, 1);
+        PTQ1_0_MC_SUB(2, a2, t1, 1);
+        PTQ1_0_MC_SUB(3, a3, t1, 1);
+        PTQ1_0_MC_SUB(4, a4, t1, 1);
+        PTQ1_0_MC_SUB(5, a5, t1, 1);
+        PTQ1_0_MC_SUB(6, a6, t1, 1);
+        PTQ1_0_MC_SUB(7, a7, t1, 1);
+
+        const __m256i ab = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1), sh2);
+        const __m256i bb = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(b), sh3);
+        const __m256i t2 = _mm256_sub_epi8(ptq1_0_mc_trit(ptq1_0_mc_mul_u8(ab, c2)), one);
+        const __m256i t3 = _mm256_sub_epi8(ptq1_0_mc_trit(ptq1_0_mc_mul_u8(bb, c3)), one);
+        PTQ1_0_MC_SUB(0, a0, t2, 2);
+        PTQ1_0_MC_SUB(1, a1, t2, 2);
+        PTQ1_0_MC_SUB(2, a2, t2, 2);
+        PTQ1_0_MC_SUB(3, a3, t2, 2);
+        PTQ1_0_MC_SUB(4, a4, t2, 2);
+        PTQ1_0_MC_SUB(5, a5, t2, 2);
+        PTQ1_0_MC_SUB(6, a6, t2, 2);
+        PTQ1_0_MC_SUB(7, a7, t2, 2);
+        PTQ1_0_MC_SUB(0, a0, t3, 3);
+        PTQ1_0_MC_SUB(1, a1, t3, 3);
+        PTQ1_0_MC_SUB(2, a2, t3, 3);
+        PTQ1_0_MC_SUB(3, a3, t3, 3);
+        PTQ1_0_MC_SUB(4, a4, t3, 3);
+        PTQ1_0_MC_SUB(5, a5, t3, 3);
+        PTQ1_0_MC_SUB(6, a6, t3, 3);
+        PTQ1_0_MC_SUB(7, a7, t3, 3);
+    }
+    s[0] = hsum_float_8(a0);
+    s[1] = hsum_float_8(a1);
+    s[2] = hsum_float_8(a2);
+    s[3] = hsum_float_8(a3);
+    s[4] = hsum_float_8(a4);
+    s[5] = hsum_float_8(a5);
+    s[6] = hsum_float_8(a6);
+    s[7] = hsum_float_8(a7);
+}
+
+static void ptq1_0_q8_0_2col(const block_ptq1_0 * GGML_RESTRICT x, int nb, const char * GGML_RESTRICT ybase, size_t stride_y, float * GGML_RESTRICT s) {
+    PTQ1_0_MC_CONSTS();
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT xb = (const uint8_t *) &x[i];
+        __m256i t0, t1, t2, t3;
+        PTQ1_0_MC_DECODE(xb, t0, t1, t2, t3);
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        PTQ1_0_MC_COL(0, a0);
+        PTQ1_0_MC_COL(1, a1);
+    }
+    s[0] = hsum_float_8(a0);
+    s[1] = hsum_float_8(a1);
+}
+
+#undef PTQ1_0_MC_SUB
+#undef PTQ1_0_MC_COL
+#undef PTQ1_0_MC_DECODE
+#undef PTQ1_0_MC_CONSTS
+#endif
+
+void ggml_vec_dot_ptq1_0_q8_0_multi(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int ncols, size_t stride_y) {
+    const int nb = n / QK_PTQ1_0;
+
+    assert(n % QK_PTQ1_0 == 0);
+    assert(ncols >= 1 && ncols <= 16);
+
+#if defined(__AVX2__)
+    const block_ptq1_0 * x = (const block_ptq1_0 *) vx;
+    // processed in register-sized groups; each group decodes the block once
+    const char * y = (const char *) vy;
+    int c = 0;
+
+    for (; ncols - c >= 8; c += 8) {
+        ptq1_0_q8_0_8col(x, nb, y + (size_t) c * stride_y, stride_y, s + c);
+    }
+    if (ncols - c >= 4) {
+        ptq1_0_q8_0_4col(x, nb, y + (size_t) c * stride_y, stride_y, s + c);
+        c += 4;
+    }
+    if (ncols - c >= 2) {
+        ptq1_0_q8_0_2col(x, nb, y + (size_t) c * stride_y, stride_y, s + c);
+        c += 2;
+    }
+    if (ncols - c == 1) {
+        ggml_vec_dot_ptq1_0_q8_0(n, &s[c], sizeof(float), vx, 0, y + (size_t) c * stride_y, 0, 1);
+        c += 1;
+    }
+    assert(c == ncols);
+#else
+    UNUSED(nb);
+    ggml_vec_dot_ptq1_0_q8_0_multi_generic(n, s, vx, vy, ncols, stride_y);
+#endif
+}
+
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

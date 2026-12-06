@@ -1199,6 +1199,34 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+// PTQ1_0 tile: each src0 row is decoded once and dotted with ncols activation rows.
+// The token block must stay inside one ne1 plane so that the activation rows are
+// uniformly strided; dst_col points at the first token of the block.
+static void ggml_compute_forward_mul_mat_ptq1_0_multicol(
+        int64_t ne00,
+        size_t nb01,
+        size_t nb1,
+        const char * src0_row,
+        const char * src1_col,
+        size_t src1_col_stride,
+        char * dst_col,
+        int64_t ncols,
+        int64_t ir0_start,
+        int64_t ir0_end) {
+    GGML_ASSERT(ncols >= 1 && ncols <= 16);
+
+    for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += 16) {
+        const int64_t ir0_stop = MIN(iir0 + 16, ir0_end);
+        for (int64_t ir0 = iir0; ir0 < ir0_stop; ++ir0) {
+            float tmp[16];
+            ggml_vec_dot_ptq1_0_q8_0_multi((int) ne00, tmp, src0_row + ir0 * nb01, src1_col, (int) ncols, src1_col_stride);
+            for (int64_t ic = 0; ic < ncols; ++ic) {
+                memcpy(dst_col + ic * nb1 + ir0 * sizeof(float), &tmp[ic], sizeof(float));
+            }
+        }
+    }
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1251,6 +1279,27 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t blck_0_split = blck_0 / num_rows_per_vec_dot;
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        // PTQ1_0 has no nrc tiling: a token block is where weight blocks can be reused across tokens
+        const int64_t ncols = MIN(iir1 + blck_1, ir1_end) - iir1;
+
+        if (type == GGML_TYPE_PTQ1_0 && num_rows_per_vec_dot == 1 && ncols >= 2 && ncols <= 16) {
+            const int64_t i13 = iir1 / (ne12 * ne1);
+            const int64_t i12 = (iir1 - i13 * ne12 * ne1) / ne1;
+            const int64_t i11 = iir1 - i13 * ne12 * ne1 - i12 * ne1;
+
+            if (i11 + ncols <= ne1) {
+                const char * src0_row = (const char *) src0->data + i12 / r2 * nb02 + i13 / r3 * nb03;
+                const char * src1_col = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                        : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                char * dst_col = (char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3);
+
+                ggml_compute_forward_mul_mat_ptq1_0_multicol(ne00, nb01, nb1, src0_row, src1_col, src1_col_stride, dst_col, ncols, ir0_start, ir0_end);
+                continue;
+            }
+        }
+
         for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
                 const int64_t i13 = (ir1 / (ne12 * ne1));

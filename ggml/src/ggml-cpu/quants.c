@@ -183,6 +183,13 @@ void ggml_vec_dot_q1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     *s = sumf;
 }
 
+// fallback for targets without a native multi-column kernel: the block is decoded once per column
+void ggml_vec_dot_ptq1_0_q8_0_multi_generic(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int ncols, size_t stride_y) {
+    for (int c = 0; c < ncols; ++c) {
+        ggml_vec_dot_ptq1_0_q8_0_generic(n, &s[c], sizeof(float), vx, 0, (const char *) vy + (size_t) c * stride_y, 0, 1);
+    }
+}
+
 void ggml_vec_dot_q2_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK2_0;
     const int nb = n / qk;
