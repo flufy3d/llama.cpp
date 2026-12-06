@@ -1945,11 +1945,190 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+///////////////////////////////
+
+// per-op CPU time accounting, enabled with GGML_CPU_PROFILE=1
+// Each thread accumulates into slot[ith]; only thread 0 counts op calls.
+// wall_ms is the slowest thread slice for an op, so the summed wall_ms is an
+// estimate of the time accounted by ops; thr is summed CPU time / that slice.
+
+#define GGML_CPU_PROFILE_MAX_THREADS GGML_MAX_N_THREADS
+
+struct ggml_cpu_profile_row {
+    enum ggml_op op;
+    uint64_t    count;
+    uint64_t    ticks;
+    uint64_t    max_ticks;
+};
+
+struct ggml_cpu_profile_slot {
+    uint64_t count[GGML_OP_COUNT];
+    uint64_t ticks[GGML_OP_COUNT];
+    int64_t  t_first;
+    int64_t  t_last;
+};
+
+static bool g_cpu_profile = false;
+
+static struct ggml_cpu_profile_slot g_cpu_profile_slots[GGML_CPU_PROFILE_MAX_THREADS];
+
+static int64_t ggml_cpu_profile_ticks(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (int64_t) t.QuadPart;
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t) t.tv_sec * 1000000000 + (int64_t) t.tv_nsec;
+#endif
+}
+
+static double ggml_cpu_profile_ns_per_tick(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart > 0 ? 1e9/(double) f.QuadPart : 1.0;
+#else
+    return 1.0;
+#endif
+}
+
+static void ggml_cpu_profile_add(enum ggml_op op, const struct ggml_compute_params * params, int64_t t0) {
+    if (op < 0 || op >= GGML_OP_COUNT || params->ith < 0 || params->ith >= GGML_CPU_PROFILE_MAX_THREADS) {
+        return;
+    }
+
+    struct ggml_cpu_profile_slot * slot = &g_cpu_profile_slots[params->ith];
+
+    const int64_t t1 = ggml_cpu_profile_ticks();
+    slot->ticks[op] += (uint64_t) (t1 - t0);
+    if (params->ith == 0) {
+        slot->count[op]++;
+    }
+    if (slot->t_first == 0) {
+        slot->t_first = t0;
+    }
+    slot->t_last = t1;
+}
+
+static int ggml_cpu_profile_cmp(const void * a, const void * b) {
+    const struct ggml_cpu_profile_row * ra = (const struct ggml_cpu_profile_row *) a;
+    const struct ggml_cpu_profile_row * rb = (const struct ggml_cpu_profile_row *) b;
+    if (ra->ticks < rb->ticks) {
+        return 1;
+    }
+    if (ra->ticks > rb->ticks) {
+        return -1;
+    }
+    return 0;
+}
+
+static void ggml_cpu_profile_print(void) {
+    if (!g_cpu_profile) {
+        return;
+    }
+
+    struct ggml_cpu_profile_row rows[GGML_OP_COUNT];
+
+    for (int op = 0; op < GGML_OP_COUNT; ++op) {
+        rows[op].op        = (enum ggml_op) op;
+        rows[op].count     = 0;
+        rows[op].ticks     = 0;
+        rows[op].max_ticks = 0;
+    }
+
+    int64_t t_first = 0;
+    int64_t t_last  = 0;
+    int     n_active = 0;
+
+    for (int s = 0; s < GGML_CPU_PROFILE_MAX_THREADS; ++s) {
+        const struct ggml_cpu_profile_slot * slot = &g_cpu_profile_slots[s];
+        if (slot->t_first == 0) {
+            continue;
+        }
+        n_active++;
+        for (int op = 0; op < GGML_OP_COUNT; ++op) {
+            rows[op].count += slot->count[op];
+            rows[op].ticks += slot->ticks[op];
+            if (slot->ticks[op] > rows[op].max_ticks) {
+                rows[op].max_ticks = slot->ticks[op];
+            }
+        }
+        if (t_first == 0 || slot->t_first < t_first) {
+            t_first = slot->t_first;
+        }
+        if (slot->t_last > t_last) {
+            t_last = slot->t_last;
+        }
+    }
+
+    uint64_t total_ticks = 0;
+    uint64_t total_count = 0;
+    uint64_t total_max   = 0;
+    for (int op = 0; op < GGML_OP_COUNT; ++op) {
+        total_ticks += rows[op].ticks;
+        total_count += rows[op].count;
+        total_max   += rows[op].max_ticks;
+    }
+
+    qsort(rows, GGML_OP_COUNT, sizeof(rows[0]), ggml_cpu_profile_cmp);
+
+    const double ns_per_tick = ggml_cpu_profile_ns_per_tick();
+    const double total_ms    = (double) total_ticks*ns_per_tick*1e-6;
+    const double wall_s      = t_first != 0 && t_last > t_first
+        ? (double) (t_last - t_first)*ns_per_tick*1e-9 : 0.0;
+    const double summed_s    = total_ms*1e-3;
+    const double wall_est_ms = (double) total_max*ns_per_tick*1e-6;
+
+    fprintf(stderr, "\nGGML_CPU_PROFILE: %d thread(s), wall %.3f s, summed op time %.3f s (%.2fx wall)\n",
+            n_active, wall_s, summed_s, wall_s > 0.0 ? summed_s/wall_s : 0.0);
+    fprintf(stderr, "GGML_CPU_PROFILE: wall estimate %.3f s, unaccounted %.3f s (%.2f%%)\n",
+            wall_est_ms*1e-3, wall_s - wall_est_ms*1e-3,
+            wall_s > 0.0 ? 100.0*(wall_s - wall_est_ms*1e-3)/wall_s : 0.0);
+    fprintf(stderr, "GGML_CPU_PROFILE: %-24s %12s %14s %8s %14s %8s %6s\n",
+            "op", "count", "total_ms", "cpu%", "wall_ms", "wall%", "thr");
+
+    for (int i = 0; i < GGML_OP_COUNT; ++i) {
+        if (rows[i].count == 0) {
+            continue;
+        }
+        const double pct      = total_ticks > 0 ? 100.0*(double) rows[i].ticks/(double) total_ticks : 0.0;
+        const double wall_pct = total_max > 0 ? 100.0*(double) rows[i].max_ticks/(double) total_max : 0.0;
+        const double thr      = rows[i].max_ticks > 0 ? (double) rows[i].ticks/(double) rows[i].max_ticks : 0.0;
+        fprintf(stderr, "GGML_CPU_PROFILE: %-24s %12" PRIu64 " %14.3f %8.2f %14.3f %8.2f %6.2f\n",
+                ggml_op_name(rows[i].op), rows[i].count,
+                (double) rows[i].ticks*ns_per_tick*1e-6, pct,
+                (double) rows[i].max_ticks*ns_per_tick*1e-6, wall_pct, thr);
+    }
+
+    fprintf(stderr, "GGML_CPU_PROFILE: %-24s %12" PRIu64 " %14.3f %8.2f %14.3f %8.2f %6.2f\n",
+            "TOTAL", total_count, total_ms, 100.0,
+            wall_est_ms, 100.0,
+            total_max > 0 ? (double) total_ticks/(double) total_max : 0.0);
+}
+
+static void ggml_cpu_profile_init(void) {
+    const char * env = getenv("GGML_CPU_PROFILE");
+    g_cpu_profile = env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+    if (g_cpu_profile) {
+        atexit(ggml_cpu_profile_print);
+    }
+}
+
+///////////////////////////////
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
     if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
         return;
+    }
+
+    const bool profile = g_cpu_profile;
+    int64_t t_profile = 0;
+    if (profile) {
+        t_profile = ggml_cpu_profile_ticks();
     }
 
     // extra_buffer op?
@@ -1958,6 +2137,9 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             ggml_compute_forward_mul_mat_scale(params, tensor);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID) {
             ggml_compute_forward_mul_mat_id_scale(params, tensor);
+        }
+        if (profile) {
+            ggml_cpu_profile_add(tensor->op, params, t_profile);
         }
         return;
     }
@@ -2382,6 +2564,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 GGML_ABORT("fatal error");
             }
+    }
+
+    if (profile) {
+        ggml_cpu_profile_add(tensor->op, params, t_profile);
     }
 }
 
@@ -3301,7 +3487,17 @@ static int ggml_cpu_try_fuse_ops(
                 mul_w->ne[0]        == node->ne[0]   &&
                 mul_w->nb[0]        == sizeof(float)) {
 
+                const bool profile = g_cpu_profile;
+                int64_t t_profile = 0;
+                if (profile) {
+                    t_profile = ggml_cpu_profile_ticks();
+                }
+
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+
+                if (profile) {
+                    ggml_cpu_profile_add(node->op, params, t_profile);
+                }
                 return 1;
             }
         }
@@ -4147,6 +4343,8 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
         }
+
+        ggml_cpu_profile_init();
 
         is_first_call = false;
     }
