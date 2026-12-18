@@ -534,10 +534,25 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
             return;
         }
 
+        int64_t n_marked = 0;
+        if (ubatch->output != nullptr) {
+            for (int i = 0; i < n_tokens; ++i) {
+                if (ubatch->output[i]) {
+                    n_marked++;
+                }
+            }
+        }
+        const bool use_explicit = (n_marked > 0 && n_marked < n_tokens);
+
         std::vector<int> target_pos(n_seqs_unq, -1);
         std::vector<int> target_row(n_seqs_unq, -1);
 
+        int out_row = 0;
         for (int i = 0; i < n_tokens; ++i) {
+            if (use_explicit && !ubatch->output[i]) {
+                continue;
+            }
+            const int row_idx = use_explicit ? out_row++ : i;
             const llama_pos pos = ubatch->pos[i];
 
             for (int s = 0; s < ubatch->n_seq_id[i]; ++s) {
@@ -550,7 +565,7 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
                     (!last && pos <  target_pos[seq_idx])
                 ) {
                     target_pos[seq_idx] = pos;
-                    target_row[seq_idx] = i;
+                    target_row[seq_idx] = row_idx;
                 }
             }
         }

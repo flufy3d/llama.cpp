@@ -2183,8 +2183,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const int64_t n_vocab = vocab.n_tokens();
 
-    // when computing embeddings, all tokens are output
-    const bool output_all   = cparams.embeddings;
+    // when computing embeddings, all tokens are output by default; for causal LAST/RANK pooling,
+    // callers may mark only the target token(s) per sequence (e.g., right-padded equal-length batches)
+    bool has_explicit_outputs = false;
+    if (cparams.embeddings && cparams.causal_attn &&
+        (cparams.pooling_type == LLAMA_POOLING_TYPE_LAST || cparams.pooling_type == LLAMA_POOLING_TYPE_RANK)) {
+        bool any_true  = false;
+        bool any_false = false;
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.output) { any_true  = true; }
+            else            { any_false = true; }
+        }
+        has_explicit_outputs = any_true && any_false;
+    }
+    const bool output_all   = cparams.embeddings && !has_explicit_outputs;
     // non-causal attention needs the whole sequence in one ubatch
     const bool embd_all     = output_all || !cparams.causal_attn;
     const bool has_samplers = !sampling.samplers.empty();
