@@ -991,7 +991,48 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+static std::atomic<int> ggml_cuda_stream_prio_level{0};
+static std::mutex ggml_cuda_stream_prio_mu;
+static std::unordered_map<const ggml_backend_cuda_context *, int> ggml_cuda_applied_stream_prio;
+
+static void ggml_cuda_apply_stream_priority(ggml_backend_cuda_context * cuda_ctx) {
+    const int target = ggml_cuda_stream_prio_level.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(ggml_cuda_stream_prio_mu);
+    auto it = ggml_cuda_applied_stream_prio.find(cuda_ctx);
+    const int cur = (it != ggml_cuda_applied_stream_prio.end()) ? it->second : 0;
+    if (cur == target && (target == 0 || cuda_ctx->streams[cuda_ctx->device][cuda_ctx->curr_stream_no] != nullptr)) {
+        return;
+    }
+    const int dev = cuda_ctx->device;
+    const int sno = cuda_ctx->curr_stream_no;
+    ggml_cuda_set_device(dev);
+    if (cuda_ctx->streams[dev][sno] != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->streams[dev][sno]));
+        CUDA_CHECK(cudaStreamDestroy(cuda_ctx->streams[dev][sno]));
+        cuda_ctx->streams[dev][sno] = nullptr;
+    }
+    if (target == 0) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->streams[dev][sno], cudaStreamNonBlocking));
+    } else {
+        int least = 0, greatest = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        const int cuda_prio = (target > 0) ? greatest : least;
+        CUDA_CHECK(cudaStreamCreateWithPriority(&cuda_ctx->streams[dev][sno], cudaStreamNonBlocking, cuda_prio));
+    }
+    if (cuda_ctx->cublas_handles[dev][sno] != nullptr) {
+        CUBLAS_CHECK(cublasSetStream(cuda_ctx->cublas_handles[dev][sno], cuda_ctx->streams[dev][sno]));
+    }
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+#endif
+    ggml_cuda_applied_stream_prio[cuda_ctx] = target;
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    {
+        std::lock_guard<std::mutex> lk(ggml_cuda_stream_prio_mu);
+        ggml_cuda_applied_stream_prio.erase(this);
+    }
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -3524,6 +3565,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_apply_stream_priority(cuda_ctx);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3892,6 +3934,15 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
 
 void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
     return ggml_backend_is_cuda(backend) ? (void *) static_cast<ggml_backend_cuda_context *>(backend->context)->stream() : nullptr;
+}
+
+void ggml_backend_cuda_set_stream_priority(int priority_level) {
+    int clamped = (priority_level < 0) ? -1 : ((priority_level > 0) ? 1 : 0);
+    ggml_cuda_stream_prio_level.store(clamped, std::memory_order_relaxed);
+}
+
+int ggml_backend_cuda_get_stream_priority(void) {
+    return ggml_cuda_stream_prio_level.load(std::memory_order_relaxed);
 }
 
 int ggml_backend_cuda_get_device_count() {
