@@ -11496,6 +11496,449 @@ struct test_top_k_mask : public test_case {
     }
 };
 
+// GGML_OP_QWEN3TTS_FRAME
+struct test_qwen3tts_frame : public test_case {
+    struct dims {
+        int n_layer_t;
+        int n_layer_cp;
+        int n_embd;
+        int n_head;
+        int n_head_kv;
+        int hd;
+        int n_ff;
+        int n_vocab_t;
+        int n_vocab_cp;
+        int n_cb;
+        int kv_size;
+
+        // code predictor attention and ffn, 0: the talker's value
+        int   n_head_cp    = 0;
+        int   n_head_kv_cp = 0;
+        int   hd_cp        = 0;
+        int   n_ff_cp      = 0;
+        float theta_cp     = 0.0f;
+    };
+
+    static dims resolve(dims d) {
+        d.n_head_cp    = d.n_head_cp    ? d.n_head_cp    : d.n_head;
+        d.n_head_kv_cp = d.n_head_kv_cp ? d.n_head_kv_cp : d.n_head_kv;
+        d.hd_cp        = d.hd_cp        ? d.hd_cp        : d.hd;
+        d.n_ff_cp      = d.n_ff_cp      ? d.n_ff_cp      : d.n_ff;
+        d.theta_cp     = d.theta_cp != 0.0f ? d.theta_cp : 1e6f;
+        return d;
+    }
+
+    // a region of the arenas, in plan descriptor terms
+    struct region {
+        int       arena;
+        ggml_type type;
+        int64_t   ne0, ne1, ne2;
+        size_t    offs, nb1, nb2;
+        float     scale;  // weights: std, norms: < 0
+    };
+
+    const dims      d;
+    const ggml_type type_lin;     // linear weights
+    const ggml_type type_emb;     // E0, CP_EMBD, CP_HEAD, OUTPUT
+    const ggml_type type_down_cp; // CP ffn down
+    const int32_t   top_k;
+    const float     temp;
+    const int       n_frames;     // frames chained by dep
+    const int       p0;
+    const int       k0;
+    const int32_t   min_frames;
+    const bool      force_eos;    // logits0[eos] = +50
+    const bool      pad;          // padded row strides: unaligned rows, KV rows with gaps
+    const int32_t   top_k_cp;
+    const float     temp_cp;
+
+    int32_t eos;
+    int32_t suppress_lo;
+    int32_t suppress_hi;
+
+    std::vector<int32_t> plan;
+    std::vector<region>  regions; // by descriptor index
+    size_t               arena_size[2] = { 0, 0 };
+    size_t               state_offs    = 0;
+
+    // h and logits0 of the initial state, a frame that stops before any frame ran echoes them
+    std::vector<float> h_init;
+    std::vector<float> l_init;
+
+    std::string vars() override {
+        const int n_embd = d.n_embd, n_layer = d.n_layer_t, n_cb = d.n_cb, kv_size = d.kv_size, hd = d.hd, hd_cp = d.hd_cp;
+        const int n_head_cp = d.n_head_cp, n_ff_cp = d.n_ff_cp, n_vocab_t = d.n_vocab_t;
+        return VARS_TO_STR20(n_embd, n_layer, n_cb, kv_size, n_vocab_t, hd, hd_cp, n_head_cp, n_ff_cp, type_lin, type_emb,
+                type_down_cp, top_k, temp, top_k_cp, temp_cp, n_frames, p0, k0, min_frames) +
+               "," + VARS_TO_STR2(force_eos, pad);
+    }
+
+    // codes and flags must match exactly, h and logits within the tolerance
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    // the outcome the spec requires, independent of the backends agreeing: a holds the result of one frame of the chain
+    bool check_outcome(const float * a) const {
+        const int     flag  = (int) a[0];
+        const int     k     = (int) a[1];
+        const int     c0    = (int) a[2];
+        const float * codes = a + 4;
+        const float * out_h = codes + d.n_cb;
+        const float * out_l = out_h + d.n_embd;
+
+        auto fail = [&](const char * what) {
+            printf("[QWEN3TTS_FRAME] %s (flag %g, k %g, c0 %g) ", what, a[0], a[1], a[2]);
+            return false;
+        };
+
+        for (int i = 0; i < 4 + d.n_cb; ++i) {
+            if (a[i] != floorf(a[i])) {
+                return fail("non-integer flag, k or code");
+            }
+        }
+        if (a[3] != 0.0f || a[2] != codes[0]) {
+            return fail("dst[2] must be codes[0] and dst[3] must be 0");
+        }
+        // frames run with k0, k0 + 1, ...; a stopped frame keeps k
+        if (k < k0 || k >= k0 + n_frames) {
+            return fail("k used out of range");
+        }
+
+        // the flag the spec requires: -1 means eos may be sampled (0 or 1)
+        const bool kv_full = p0 + k >= d.kv_size;
+        int want;
+        if (force_eos && k0 >= min_frames) {
+            want = 1;                     // the first frame picks the forced eos, later frames see state.eos
+        } else if (k < min_frames || (force_eos && k == k0)) {
+            want = kv_full ? 2 : 0;       // eos is held off
+        } else {
+            want = -1;
+        }
+        if (want >= 0 ? flag != want : (flag != 1 && flag != (kv_full ? 2 : 0))) {
+            return fail("wrong eos flag");
+        }
+        if (force_eos && k0 >= min_frames && k != k0) {
+            return fail("eos must not advance k");
+        }
+
+        switch (flag) {
+            case 0:
+                if (c0 < 0 || c0 >= suppress_lo) {
+                    return fail("c0 is suppressed or eos");
+                }
+                for (int g = 1; g < d.n_cb; ++g) {
+                    if (codes[g] < 0.0f || codes[g] >= (float) d.n_vocab_cp) {
+                        return fail("CP code out of range");
+                    }
+                }
+                break;
+            case 1:
+            case 2:
+                if (codes[0] != (flag == 1 ? (float) eos : 0.0f)) {
+                    return fail("codes[0] of a stopped frame");
+                }
+                for (int g = 1; g < d.n_cb; ++g) {
+                    if (codes[g] != 0.0f) {
+                        return fail("codes of a stopped frame must be 0");
+                    }
+                }
+                // stopped before any frame ran: h and logits are the initial state
+                if (k == k0 && !h_init.empty() &&
+                    (memcmp(out_h, h_init.data(), d.n_embd*sizeof(float)) != 0 ||
+                     memcmp(out_l, l_init.data(), d.n_vocab_t*sizeof(float)) != 0)) {
+                    return fail("a stopped frame must echo the state");
+                }
+                break;
+            default:
+                return fail("invalid flag");
+        }
+        return true;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const size_t n_int = 4 + d.n_cb;
+        if (n != n_int + d.n_embd + d.n_vocab_t) {
+            return nmse(a, b, n);
+        }
+        for (size_t i = 0; i < n_int; ++i) {
+            if (a[i] != b[i]) {
+                printf("[QWEN3TTS_FRAME] dst[%zu] mismatch: %g vs %g ", i, a[i], b[i]);
+                return INFINITY;
+            }
+        }
+        if (!check_outcome(a) || !check_outcome(b)) {
+            return INFINITY;
+        }
+        return nmse(a + n_int, b + n_int, n - n_int);
+    }
+
+    bool deterministic(ggml_backend_t backend) override {
+        return ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+    }
+
+    // weights read once per frame plus the KV prefix
+    size_t op_size(ggml_tensor * t) override {
+        size_t size = ggml_nbytes(t);
+        const int i_kv = ggml_qwen3tts_desc_index(plan.data(), GGML_QWEN3TTS_DESC_KV_K, false, 0);
+        for (int i = 0; i < i_kv; ++i) {
+            const region & r = regions[i];
+            size += r.ne2*r.ne1*ggml_row_size(r.type, r.ne0);
+        }
+        size += (size_t) 2*d.n_layer_t*(p0 + k0 + 1)*d.n_head_kv*d.hd*sizeof(ggml_fp16_t);
+        return size;
+    }
+
+    // top_k_cp/temp_cp < 0: the cb0 values
+    test_qwen3tts_frame(dims d_, ggml_type type_lin = GGML_TYPE_F32, ggml_type type_emb = GGML_TYPE_F32,
+            ggml_type type_down_cp = GGML_TYPE_F32, int32_t top_k = 0, float temp = 0.0f, int n_frames = 1,
+            int p0 = 10, int k0 = 0, int32_t min_frames = 2, bool force_eos = false, bool pad = false,
+            int32_t top_k_cp = -1, float temp_cp = -1.0f)
+        : d(resolve(d_)), type_lin(type_lin), type_emb(type_emb), type_down_cp(type_down_cp), top_k(top_k), temp(temp),
+          n_frames(n_frames), p0(p0), k0(k0), min_frames(min_frames), force_eos(force_eos), pad(pad),
+          top_k_cp(top_k_cp < 0 ? top_k : top_k_cp), temp_cp(temp_cp < 0.0f ? temp : temp_cp) {
+        // codec layout of the real model scaled to n_vocab_t: codes below 2/3, specials above, eos among them
+        suppress_lo = d.n_vocab_t*2/3;
+        suppress_hi = d.n_vocab_t;
+        eos         = suppress_lo + 6;
+
+        plan.assign(GGML_QWEN3TTS_HDR_SIZE, 0);
+        int32_t * h = plan.data();
+        h[GGML_QWEN3TTS_HDR_VERSION]      = GGML_QWEN3TTS_VERSION;
+        h[GGML_QWEN3TTS_HDR_N_LAYER_T]    = d.n_layer_t;
+        h[GGML_QWEN3TTS_HDR_N_LAYER_CP]   = d.n_layer_cp;
+        h[GGML_QWEN3TTS_HDR_N_EMBD]       = d.n_embd;
+        h[GGML_QWEN3TTS_HDR_N_HEAD]       = d.n_head;
+        h[GGML_QWEN3TTS_HDR_N_HEAD_KV]    = d.n_head_kv;
+        h[GGML_QWEN3TTS_HDR_HEAD_DIM]     = d.hd;
+        h[GGML_QWEN3TTS_HDR_N_FF_T]       = d.n_ff;
+        h[GGML_QWEN3TTS_HDR_N_HEAD_CP]    = d.n_head_cp;
+        h[GGML_QWEN3TTS_HDR_N_HEAD_KV_CP] = d.n_head_kv_cp;
+        h[GGML_QWEN3TTS_HDR_HEAD_DIM_CP]  = d.hd_cp;
+        h[GGML_QWEN3TTS_HDR_N_FF_CP]      = d.n_ff_cp;
+        h[GGML_QWEN3TTS_HDR_N_VOCAB_T]    = d.n_vocab_t;
+        h[GGML_QWEN3TTS_HDR_N_VOCAB_CP]   = d.n_vocab_cp;
+        h[GGML_QWEN3TTS_HDR_N_CB]         = d.n_cb;
+        h[GGML_QWEN3TTS_HDR_KV_SIZE]      = d.kv_size;
+        const float eps = 1e-6f, theta = 1e6f;
+        memcpy(&h[GGML_QWEN3TTS_HDR_EPS],      &eps,        sizeof(float));
+        memcpy(&h[GGML_QWEN3TTS_HDR_THETA_T],  &theta,      sizeof(float));
+        memcpy(&h[GGML_QWEN3TTS_HDR_THETA_CP], &d.theta_cp, sizeof(float));
+
+        const int n_desc = ggml_qwen3tts_n_desc(h);
+        h[GGML_QWEN3TTS_HDR_N_DESC] = n_desc;
+        regions.resize(n_desc);
+
+        // arena 0: weights, arena 1: KV cache and state
+        auto add = [&](int idx, int arena, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, float scale, size_t row_pad) {
+            region & r = regions[idx];
+            r.arena = arena;
+            r.type  = type;
+            r.ne0   = ne0;
+            r.ne1   = ne1;
+            r.ne2   = ne2;
+            r.nb1   = ggml_row_size(type, ne0) + row_pad;
+            r.nb2   = r.nb1*ne1;
+            r.offs  = GGML_PAD(arena_size[arena], 64);
+            r.scale = scale;
+            arena_size[arena] = r.offs + r.nb2*ne2;
+        };
+
+        // linear rows: 8 more bytes break the 16 byte alignment of f32/f16/bf16 rows, 2 more the 4 byte alignment of q8_0 rows
+        auto lin_pad = [&](ggml_type type) -> size_t {
+            return !pad ? 0 : type == GGML_TYPE_Q8_0 ? 2 : 8;
+        };
+        auto lin = [&](int idx, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2 = 1, float gain = 1.0f) {
+            add(idx, 0, type, ne0, ne1, ne2, gain/sqrtf((float) ne0), lin_pad(type));
+        };
+        auto norm = [&](int idx, int64_t n) {
+            add(idx, 0, GGML_TYPE_F32, n, 1, 1, -1.0f, 0);
+        };
+
+        for (int cp = 0; cp < 2; ++cp) {
+            const int hd   = cp ? d.hd_cp : d.hd;
+            const int n_q  = (cp ? d.n_head_cp    : d.n_head)*hd;
+            const int n_kv = (cp ? d.n_head_kv_cp : d.n_head_kv)*hd;
+            const int n_ff = cp ? d.n_ff_cp : d.n_ff;
+            for (int il = 0; il < (cp ? d.n_layer_cp : d.n_layer_t); ++il) {
+                auto idx = [&](ggml_qwen3tts_desc kind) {
+                    return ggml_qwen3tts_desc_index(h, kind, cp, il);
+                };
+                norm(idx(GGML_QWEN3TTS_DESC_ATTN_NORM), d.n_embd);
+                lin (idx(GGML_QWEN3TTS_DESC_Q), type_lin, d.n_embd, n_q);
+                norm(idx(GGML_QWEN3TTS_DESC_Q_NORM), hd);
+                lin (idx(GGML_QWEN3TTS_DESC_K), type_lin, d.n_embd, n_kv);
+                norm(idx(GGML_QWEN3TTS_DESC_K_NORM), hd);
+                lin (idx(GGML_QWEN3TTS_DESC_V), type_lin, d.n_embd, n_kv);
+                lin (idx(GGML_QWEN3TTS_DESC_O), type_lin, n_q, d.n_embd);
+                norm(idx(GGML_QWEN3TTS_DESC_FFN_NORM), d.n_embd);
+                lin (idx(GGML_QWEN3TTS_DESC_GATE), type_lin, d.n_embd, n_ff);
+                lin (idx(GGML_QWEN3TTS_DESC_UP),   type_lin, d.n_embd, n_ff);
+                lin (idx(GGML_QWEN3TTS_DESC_DOWN), cp ? type_down_cp : type_lin, n_ff, d.n_embd);
+            }
+        }
+        const int n_kv = d.n_head_kv*d.hd;
+        auto gidx = [&](ggml_qwen3tts_desc kind, int il = 0) {
+            return ggml_qwen3tts_desc_index(h, kind, false, il);
+        };
+        // logits of std ~2, embedding rows of std ~0.5
+        norm(gidx(GGML_QWEN3TTS_DESC_OUTPUT_NORM), d.n_embd);
+        lin (gidx(GGML_QWEN3TTS_DESC_OUTPUT), type_emb, d.n_embd, d.n_vocab_t, 1, 2.0f);
+        norm(gidx(GGML_QWEN3TTS_DESC_CP_OUTPUT_NORM), d.n_embd);
+        add (gidx(GGML_QWEN3TTS_DESC_E0),      0, type_emb, d.n_embd, d.n_vocab_t,  1,          0.5f, lin_pad(type_emb));
+        add (gidx(GGML_QWEN3TTS_DESC_CP_EMBD), 0, type_emb, d.n_embd, d.n_vocab_cp, d.n_cb - 1, 0.5f, lin_pad(type_emb));
+        lin (gidx(GGML_QWEN3TTS_DESC_CP_HEAD), type_emb, d.n_embd, d.n_vocab_cp, d.n_cb - 1, 2.0f);
+
+        for (int il = 0; il < d.n_layer_t; ++il) {
+            add(gidx(GGML_QWEN3TTS_DESC_KV_K, il), 1, GGML_TYPE_F16, n_kv, d.kv_size, 1, 1.0f, pad ? 16 : 0);
+            add(gidx(GGML_QWEN3TTS_DESC_KV_V, il), 1, GGML_TYPE_F16, n_kv, d.kv_size, 1, 1.0f, pad ? 48 : 0);
+        }
+        add(gidx(GGML_QWEN3TTS_DESC_STATE), 1, GGML_TYPE_F32, ggml_qwen3tts_frame_state_size(h), 1, 1, 0.0f, 0);
+        state_offs = regions[gidx(GGML_QWEN3TTS_DESC_STATE)].offs;
+
+        for (int i = 0; i < n_desc; ++i) {
+            const region & r = regions[i];
+            const int32_t desc[GGML_QWEN3TTS_DESC_SIZE] = {
+                r.arena, (int32_t) r.type, (int32_t) r.ne0, (int32_t) r.ne1, (int32_t) r.ne2, 0,
+                (int32_t) (r.offs & 0xFFFFFFFF), (int32_t) (r.offs >> 32),
+                (int32_t) (r.nb1  & 0xFFFFFFFF), (int32_t) (r.nb1  >> 32),
+                (int32_t) (r.nb2  & 0xFFFFFFFF), (int32_t) (r.nb2  >> 32),
+            };
+            plan.insert(plan.end(), desc, desc + GGML_QWEN3TTS_DESC_SIZE);
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * plan_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, plan.size());
+        ggml_set_name(plan_t, "plan");
+
+        ggml_tensor * arenas[2];
+        for (int i = 0; i < 2; ++i) {
+            arenas[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, arena_size[i]);
+            ggml_set_name(arenas[i], i == 0 ? "arena0" : "arena1");
+        }
+
+        ggml_tensor * out = nullptr;
+        for (int f = 0; f < n_frames; ++f) {
+            ggml_tensor * u = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d.n_cb);
+            ggml_format_name(u, "u_%d", f);
+
+            ggml_tensor * embd_add = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d.n_embd);
+            ggml_format_name(embd_add, "embd_add_%d", f);
+
+            out = ggml_qwen3tts_frame(ctx, plan_t, u, embd_add, out, arenas, 2, d.n_vocab_t,
+                    top_k, temp, top_k_cp, temp_cp, 1.05f, min_frames, eos, suppress_lo, suppress_hi);
+            ggml_format_name(out, "out_%d", f);
+        }
+
+        return out;
+    }
+
+    // fast normal-ish numbers for the large perf arenas: a sum of 4 uniforms, std 1
+    struct rng {
+        uint64_t s;
+        float uniform() {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            return (float) (s >> 40) * (1.0f/16777216.0f);
+        }
+        float normal() {
+            return (uniform() + uniform() + uniform() + uniform() - 2.0f)*1.7320508f;
+        }
+    };
+
+    void initialize_tensors(ggml_context * ctx) override {
+        rng gen = { 0x9E3779B97F4A7C15ull };
+
+        std::vector<uint8_t> arena[2];
+        arena[0].assign(arena_size[0], 0);
+        arena[1].assign(arena_size[1], 0);
+
+        std::vector<float> row;
+        auto fill_rows = [&](const region & r, int64_t n_rows, float mean, float std) {
+            row.resize(r.ne0);
+            for (int64_t ir = 0; ir < n_rows; ++ir) {
+                for (auto & v : row) {
+                    v = mean + std*gen.normal();
+                }
+                uint8_t * dst = arena[r.arena].data() + r.offs + ir*r.nb1;
+                switch (r.type) {
+                    case GGML_TYPE_F32:  memcpy(dst, row.data(), r.ne0*sizeof(float)); break;
+                    case GGML_TYPE_F16:  ggml_fp32_to_fp16_row(row.data(), (ggml_fp16_t *) dst, r.ne0); break;
+                    case GGML_TYPE_BF16: ggml_fp32_to_bf16_row(row.data(), (ggml_bf16_t *) dst, r.ne0); break;
+                    default:             ggml_quantize_chunk(r.type, row.data(), dst, 0, 1, r.ne0, nullptr); break;
+                }
+            }
+        };
+
+        const int i_kv    = ggml_qwen3tts_desc_index(plan.data(), GGML_QWEN3TTS_DESC_KV_K, false, 0);
+        const int i_state = ggml_qwen3tts_desc_index(plan.data(), GGML_QWEN3TTS_DESC_STATE, false, 0);
+        for (int i = 0; i < i_kv; ++i) {
+            const region & r = regions[i];
+            if (r.scale < 0.0f) {
+                fill_rows(r, 1, 1.0f, 0.1f);       // norm weights around 1
+            } else {
+                fill_rows(r, r.ne1*r.ne2, 0.0f, r.scale);
+            }
+        }
+        for (int i = i_kv; i < i_state; ++i) {
+            fill_rows(regions[i], p0 + k0, 0.0f, 1.0f); // the prompt and earlier frames
+        }
+
+        // state: k, P0, h, logits0, pen; the rest is zero
+        std::vector<float> st(regions[i_state].ne0, 0.0f);
+        st[GGML_QWEN3TTS_STATE_K]  = (float) k0;
+        st[GGML_QWEN3TTS_STATE_P0] = (float) p0;
+        float * h       = st.data() + GGML_QWEN3TTS_STATE_H;
+        float * logits0 = h + d.n_embd;
+        float * pen     = logits0 + d.n_vocab_t;
+        for (int i = 0; i < d.n_embd; ++i) {
+            h[i] = gen.normal();
+        }
+        for (int i = 0; i < d.n_vocab_t; ++i) {
+            logits0[i] = 2.0f*gen.normal();
+            pen[i]     = gen.uniform() < 0.15f ? 1.0f : 0.0f;
+        }
+        if (force_eos) {
+            logits0[eos] = 50.0f;
+            pen[eos]     = 0.0f;
+        }
+        h_init.assign(h, h + d.n_embd);
+        l_init.assign(logits0, logits0 + d.n_vocab_t);
+        memcpy(arena[1].data() + state_offs, st.data(), st.size()*sizeof(float));
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "plan") == 0) {
+                ggml_backend_tensor_set(t, plan.data(), 0, plan.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "arena0") == 0 || strcmp(t->name, "arena1") == 0) {
+                const std::vector<uint8_t> & a = arena[t->name[5] - '0'];
+                ggml_backend_tensor_set(t, a.data(), 0, a.size());
+            } else if (strncmp(t->name, "u_", 2) == 0) {
+                std::vector<float> u(d.n_cb);
+                for (auto & v : u) {
+                    v = gen.uniform();
+                }
+                ggml_backend_tensor_set(t, u.data(), 0, u.size()*sizeof(float));
+            } else if (strncmp(t->name, "embd_add_", 9) == 0) {
+                std::vector<float> e(d.n_embd);
+                for (auto & v : e) {
+                    v = 0.1f*gen.normal();
+                }
+                ggml_backend_tensor_set(t, e.data(), 0, e.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    // perf: every timed iteration restarts at frame k0
+    void reinit_perf_iter(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_get_tensor(ctx, "arena1");
+        const float k = (float) k0, eos_flag = 0.0f;
+        ggml_backend_tensor_set(a, &k,        state_offs + GGML_QWEN3TTS_STATE_K*sizeof(float),   sizeof(float));
+        ggml_backend_tensor_set(a, &eos_flag, state_offs + GGML_QWEN3TTS_STATE_EOS*sizeof(float), sizeof(float));
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -12397,6 +12840,54 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    {
+        // n_layer_t, n_layer_cp, n_embd, n_head, n_head_kv, hd, n_ff, n_vocab_t, n_vocab_cp, n_cb, kv_size
+        const test_qwen3tts_frame::dims tiny = { 2, 2,  64, 4, 2, 32,  96,  96,  64, 4,   64 };
+        const test_qwen3tts_frame::dims mid  = { 3, 2, 256, 4, 2, 64, 384, 512, 256, 8,  160 };
+        const test_qwen3tts_frame::dims lctx = { 2, 2,  64, 4, 2, 32,  96,  96,  64, 4, 1200 };
+        const ggml_type F32 = GGML_TYPE_F32, F16 = GGML_TYPE_F16, BF16 = GGML_TYPE_BF16, Q8_0 = GGML_TYPE_Q8_0;
+
+        // (a) greedy, (b) sampled
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 0, 0.0f));
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 8, 0.9f));
+        // (c) q8_0 linears, bf16 embeddings and heads, f32 CP down
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, Q8_0, BF16, F32, 8, 0.9f));
+        // (d) 4 chained frames: state, pen, k and KV rows carry over; eos is held off
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 8, 0.9f, 4, 10, 0, 1000));
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, Q8_0, F16, F32, 8, 0.9f, 4, 10, 0, 1000));
+        // (e) eos forced at k >= min_frames, the next frame sees the eos state; (f) eos is held off at k = 0
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 8, 0.9f, 2, 10, 3, 2, true));
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 8, 0.9f, 1, 10, 0, 2, true));
+        // (g) mid size
+        test_cases.emplace_back(new test_qwen3tts_frame(mid, Q8_0, Q8_0, F32, 8, 0.9f, 1, 40));
+        test_cases.emplace_back(new test_qwen3tts_frame(mid, F32,  F32,  F32, 8, 0.9f, 1, 40));
+        // f16 and unaligned rows, padded KV rows
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F16, F16, BF16, 8, 0.9f, 2, 10, 0, 1000, false, true));
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, Q8_0, Q8_0, F32, 8, 0.9f, 2, 10, 0, 1000, false, true));
+        // long context: several split-K chunks of 64 rows
+        test_cases.emplace_back(new test_qwen3tts_frame(lctx, Q8_0, F32, F32, 8, 0.9f, 2, 1100, 0, 1000));
+        // sampling over every finite id
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 0,    1.5f, 2, 10, 0, 1000));
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 1000, 1.5f, 2, 10, 0, 1000));
+        // full KV cache: the frame does not run; the cache fills up in the middle of a chain
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 8, 0.9f, 1, 64, 0, 1000));
+        test_cases.emplace_back(new test_qwen3tts_frame(tiny, F32, F32, F32, 8, 0.9f, 3, 62, 0, 1000));
+
+        // the real head_dim 128 (two RoPE pairs per lane), n_cb 16 and the real vocab sizes, small width and depth
+        const test_qwen3tts_frame::dims hd128 = { 2, 2, 256, 4, 2, 128, 384, 3072, 2048, 16, 64 };
+        test_cases.emplace_back(new test_qwen3tts_frame(hd128, Q8_0, Q8_0, F32, 50, 0.9f, 2, 40, 0, 1000));
+        test_cases.emplace_back(new test_qwen3tts_frame(hd128, F32,  BF16, F32,  0, 0.0f, 1, 61, 0, 1000));
+
+        // CP dims, theta and sampling that differ from the talker's
+        test_qwen3tts_frame::dims cpd = tiny;            // talker hd 32, 4/2 heads, n_ff 96
+        cpd.n_head_cp = 2; cpd.n_head_kv_cp = 1; cpd.hd_cp = 64; cpd.n_ff_cp = 128; cpd.theta_cp = 1e4f;
+        test_cases.emplace_back(new test_qwen3tts_frame(cpd, F32,  F32, F32, 8, 0.9f, 2, 10, 0, 1000, false, false, 0, 0.0f));
+        test_cases.emplace_back(new test_qwen3tts_frame(cpd, Q8_0, F16, F32, 0, 0.0f, 2, 10, 0, 1000, false, false, 3, 1.3f));
+        test_qwen3tts_frame::dims cpd2 = { 2, 2, 256, 2, 1, 128, 384, 384, 256, 6, 64 }; // talker hd 128, gqa 2
+        cpd2.n_head_cp = 4; cpd2.n_head_kv_cp = 4; cpd2.hd_cp = 32; cpd2.n_ff_cp = 160; cpd2.theta_cp = 1e4f;
+        test_cases.emplace_back(new test_qwen3tts_frame(cpd2, Q8_0, Q8_0, F32, 50, 0.9f, 2, 30, 0, 1000, false, false, 0, 1.1f));
     }
 
     // glu ops
@@ -16582,6 +17073,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, n_kv, 4, n_kv/4, 512, 3, true, nb, 1, 1, true));
             test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, n_kv, 0, 0, 2048, 0, false, nb, 1, 1, true));
         }
+    }
+
+    // qwen3tts_frame, Qwen3-TTS-12Hz-0.6B: q8_0 linears and tables, f32 CP down, a 200 token prompt, eos held off
+    {
+        const test_qwen3tts_frame::dims real = { 28, 5, 1024, 16, 8, 128, 3072, 3072, 2048, 16, 512 };
+        test_cases.emplace_back(new test_qwen3tts_frame(real, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32, 50, 0.9f, 1, 200, 0, 1 << 30));
     }
 
     // launch-overhead isolation: single L2_NORM launch vs batched siblings at the GDN

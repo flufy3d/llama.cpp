@@ -2318,6 +2318,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_QWEN3TTS_FRAME:
+            {
+                ggml_compute_forward_qwen3tts_frame(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2508,6 +2512,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_REPEAT_BACK:
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_SLEEP:
+        case GGML_OP_QWEN3TTS_FRAME:
             {
                 n_tasks = 1;
             } break;

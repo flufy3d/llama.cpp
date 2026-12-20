@@ -1115,6 +1115,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "QWEN3TTS_FRAME",
 
     "UNARY",
 
@@ -1136,7 +1137,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1232,6 +1233,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "qwen3tts_frame(plan, u, embd_add, dep, arenas)",
 
     "unary(x)",
 
@@ -1253,7 +1255,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6879,6 +6881,159 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_qwen3tts_frame
+
+int ggml_qwen3tts_n_desc(const int32_t * hdr) {
+    const int n_layer_t  = hdr[GGML_QWEN3TTS_HDR_N_LAYER_T];
+    const int n_layer_cp = hdr[GGML_QWEN3TTS_HDR_N_LAYER_CP];
+
+    // layers, OUTPUT_NORM, OUTPUT, CP_OUTPUT_NORM, E0, CP_EMBD, CP_HEAD, KV_K/KV_V per talker layer, STATE
+    return GGML_QWEN3TTS_N_LAYER_DESC*(n_layer_t + n_layer_cp) + 6 + 2*n_layer_t + 1;
+}
+
+int ggml_qwen3tts_desc_index(const int32_t * hdr, enum ggml_qwen3tts_desc kind, bool cp, int il) {
+    const int n_layer_t  = hdr[GGML_QWEN3TTS_HDR_N_LAYER_T];
+    const int n_layer_cp = hdr[GGML_QWEN3TTS_HDR_N_LAYER_CP];
+
+    const int i_out = GGML_QWEN3TTS_N_LAYER_DESC*n_layer_t;     // OUTPUT_NORM
+    const int i_cp  = i_out + 2;                                // first CP layer
+    const int i_glb = i_cp + GGML_QWEN3TTS_N_LAYER_DESC*n_layer_cp; // CP_OUTPUT_NORM
+    const int i_kv  = i_glb + 4;                                // KV_K of layer 0
+
+    if ((int) kind < GGML_QWEN3TTS_N_LAYER_DESC) {
+        GGML_ASSERT(il >= 0 && il < (cp ? n_layer_cp : n_layer_t));
+        return (cp ? i_cp : 0) + GGML_QWEN3TTS_N_LAYER_DESC*il + (int) kind;
+    }
+
+    switch (kind) {
+        case GGML_QWEN3TTS_DESC_OUTPUT_NORM:    return i_out;
+        case GGML_QWEN3TTS_DESC_OUTPUT:         return i_out + 1;
+        case GGML_QWEN3TTS_DESC_CP_OUTPUT_NORM: return i_glb;
+        case GGML_QWEN3TTS_DESC_E0:             return i_glb + 1;
+        case GGML_QWEN3TTS_DESC_CP_EMBD:        return i_glb + 2;
+        case GGML_QWEN3TTS_DESC_CP_HEAD:        return i_glb + 3;
+        case GGML_QWEN3TTS_DESC_KV_K:
+        case GGML_QWEN3TTS_DESC_KV_V:
+            GGML_ASSERT(il >= 0 && il < n_layer_t);
+            return i_kv + 2*il + (kind == GGML_QWEN3TTS_DESC_KV_V);
+        case GGML_QWEN3TTS_DESC_STATE:          return i_kv + 2*n_layer_t;
+        default:
+            GGML_ABORT("invalid descriptor kind");
+    }
+}
+
+int64_t ggml_qwen3tts_frame_state_size(const int32_t * hdr) {
+    const int64_t n_layer_cp = hdr[GGML_QWEN3TTS_HDR_N_LAYER_CP];
+    const int64_t n_embd     = hdr[GGML_QWEN3TTS_HDR_N_EMBD];
+    const int64_t n_q_t      = (int64_t) hdr[GGML_QWEN3TTS_HDR_N_HEAD]*hdr[GGML_QWEN3TTS_HDR_HEAD_DIM];
+    const int64_t n_kv_t     = (int64_t) hdr[GGML_QWEN3TTS_HDR_N_HEAD_KV]*hdr[GGML_QWEN3TTS_HDR_HEAD_DIM];
+    const int64_t n_q_cp     = (int64_t) hdr[GGML_QWEN3TTS_HDR_N_HEAD_CP]*hdr[GGML_QWEN3TTS_HDR_HEAD_DIM_CP];
+    const int64_t n_kv_cp    = (int64_t) hdr[GGML_QWEN3TTS_HDR_N_HEAD_KV_CP]*hdr[GGML_QWEN3TTS_HDR_HEAD_DIM_CP];
+    const int64_t n_ff       = MAX(hdr[GGML_QWEN3TTS_HDR_N_FF_T], hdr[GGML_QWEN3TTS_HDR_N_FF_CP]);
+    const int64_t n_vocab_t  = hdr[GGML_QWEN3TTS_HDR_N_VOCAB_T];
+    const int64_t n_vocab_cp = hdr[GGML_QWEN3TTS_HDR_N_VOCAB_CP];
+    const int64_t n_cb       = hdr[GGML_QWEN3TTS_HDR_N_CB];
+    const int64_t n_head     = hdr[GGML_QWEN3TTS_HDR_N_HEAD];
+    const int64_t hd         = hdr[GGML_QWEN3TTS_HDR_HEAD_DIM];
+    const int64_t hd_cp      = hdr[GGML_QWEN3TTS_HDR_HEAD_DIM_CP];
+    const int64_t n_q        = MAX(n_q_t, n_q_cp);
+    const int64_t n_kv       = MAX(n_kv_t, n_kv_cp);
+
+    // persistent part
+    int64_t n = GGML_QWEN3TTS_STATE_H + n_embd + 2*n_vocab_t;
+
+    // scratch, one layout for every backend (keep in sync with ggml-cuda/qwen3tts.cu)
+    n += 2*n_embd;                  // residual stream of up to two tokens
+    n += 2*(n_q + 2*n_kv);          // q, k, v
+    n += 2*n_q;                     // attention output
+    n += 2*2*n_ff;                  // gate, up
+    n += n_vocab_cp;                // CP logits
+    n += hd + n_cb*hd_cp;           // RoPE cos/sin: talker position, CP positions
+    n += n_layer_cp*2*n_cb*n_kv_cp; // CP K/V
+    n += n_head*GGML_QWEN3TTS_MAX_CHUNKS*(hd + 2); // split-K partials of the talker attention
+
+    return n;
+}
+
+int32_t ggml_qwen3tts_frame_max_vec(const int32_t * hdr) {
+    const int32_t n_embd = hdr[GGML_QWEN3TTS_HDR_N_EMBD];
+
+    // talker: one token, CP: two tokens at position 0 and 1, sampling: keys and candidate ids
+    int32_t n = MAX(n_embd, MAX(hdr[GGML_QWEN3TTS_HDR_N_HEAD]*hdr[GGML_QWEN3TTS_HDR_HEAD_DIM], hdr[GGML_QWEN3TTS_HDR_N_FF_T]));
+    n = MAX(n, 2*MAX(n_embd, MAX(hdr[GGML_QWEN3TTS_HDR_N_HEAD_CP]*hdr[GGML_QWEN3TTS_HDR_HEAD_DIM_CP], hdr[GGML_QWEN3TTS_HDR_N_FF_CP])));
+    n = MAX(n, 2*MAX(hdr[GGML_QWEN3TTS_HDR_N_VOCAB_T], hdr[GGML_QWEN3TTS_HDR_N_VOCAB_CP]));
+
+    return n;
+}
+
+struct ggml_tensor * ggml_qwen3tts_frame(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * plan,
+        struct ggml_tensor  * u,
+        struct ggml_tensor  * embd_add,
+        struct ggml_tensor  * dep,
+        struct ggml_tensor ** arenas,
+        int                   n_arenas,
+        int32_t               n_vocab_t,
+        int32_t               top_k,
+        float                 temp,
+        int32_t               top_k_cp,
+        float                 temp_cp,
+        float                 penalty,
+        int32_t               min_frames,
+        int32_t               eos,
+        int32_t               suppress_lo,
+        int32_t               suppress_hi) {
+    GGML_ASSERT(plan->type == GGML_TYPE_I32 && ggml_is_contiguous(plan));
+    GGML_ASSERT(ggml_nelements(plan) >= GGML_QWEN3TTS_HDR_SIZE);
+    GGML_ASSERT(u->type == GGML_TYPE_F32 && ggml_is_contiguous(u));
+    GGML_ASSERT(embd_add->type == GGML_TYPE_F32 && ggml_is_contiguous(embd_add));
+    GGML_ASSERT(n_arenas >= 1 && n_arenas <= GGML_QWEN3TTS_MAX_ARENAS && 4 + n_arenas <= GGML_MAX_SRC);
+    GGML_ASSERT(n_vocab_t > 0 && penalty > 0.0f);
+
+    const int64_t n_cb   = ggml_nelements(u);
+    const int64_t n_embd = ggml_nelements(embd_add);
+    GGML_ASSERT(n_cb >= 2 && n_cb <= GGML_QWEN3TTS_MAX_CB);
+
+    for (int i = 0; i < n_arenas; ++i) {
+        GGML_ASSERT(arenas[i] && arenas[i]->type == GGML_TYPE_I8);
+    }
+
+    // a plan already readable on the host sizes the per block staging exactly, else the backend uses a fixed budget
+    int32_t max_vec = 0;
+    if (plan->data && (plan->buffer == NULL || ggml_backend_buffer_is_host(plan->buffer))) {
+        const int32_t * hdr = (const int32_t *) plan->data;
+        if (hdr[GGML_QWEN3TTS_HDR_VERSION] == GGML_QWEN3TTS_VERSION) {
+            max_vec = ggml_qwen3tts_frame_max_vec(hdr);
+        }
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4 + n_cb + n_embd + n_vocab_t);
+
+    ggml_set_op_params_i32(result, 0,  n_arenas);
+    ggml_set_op_params_i32(result, 1,  top_k);
+    ggml_set_op_params_f32(result, 2,  temp);
+    ggml_set_op_params_i32(result, 3,  top_k_cp);
+    ggml_set_op_params_f32(result, 4,  temp_cp);
+    ggml_set_op_params_f32(result, 5,  penalty);
+    ggml_set_op_params_i32(result, 6,  min_frames);
+    ggml_set_op_params_i32(result, 7,  eos);
+    ggml_set_op_params_i32(result, 8,  suppress_lo);
+    ggml_set_op_params_i32(result, 9,  suppress_hi);
+    ggml_set_op_params_i32(result, 10, max_vec);
+
+    result->op     = GGML_OP_QWEN3TTS_FRAME;
+    result->src[0] = plan;
+    result->src[1] = u;
+    result->src[2] = embd_add;
+    result->src[3] = dep;
+    for (int i = 0; i < n_arenas; ++i) {
+        result->src[4 + i] = arenas[i];
+    }
 
     return result;
 }

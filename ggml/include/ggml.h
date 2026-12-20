@@ -421,6 +421,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_QWEN3TTS_FRAME,
 
         GGML_OP_UNARY,
 
@@ -2602,6 +2603,143 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // Qwen3-TTS frame: one frame of a talker (Qwen3 decoder, codebook 0) + code predictor (CP, codebooks 1..n_cb-1)
+    //
+    // plan: I32 [GGML_QWEN3TTS_HDR_SIZE + GGML_QWEN3TTS_DESC_SIZE*n_desc], a header (enum ggml_qwen3tts_hdr) then descriptors
+    //   descriptor: { arena, type, ne0, ne1, ne2, 0, offs_lo, offs_hi, nb1_lo, nb1_hi, nb2_lo, nb2_hi }
+    //     offs, nb1, nb2 are int64 byte values, data = arenas[arena]->data + offs, row r of slice z at data + z*nb2 + r*nb1
+    //     the elements of a row are contiguous; slot 5 is reserved and must be 0
+    //     data, nb1 and nb2 must be multiples of 4 bytes for f32 regions and of 2 bytes for f16, bf16 and q8_0 regions
+    //   descriptor order (ggml_qwen3tts_desc_index() gives the index):
+    //     talker layers 0..n_layer_t-1, GGML_QWEN3TTS_N_LAYER_DESC each (ATTN_NORM .. DOWN)
+    //     OUTPUT_NORM, OUTPUT                                [n_embd, n_vocab_t]
+    //     CP layers 0..n_layer_cp-1, GGML_QWEN3TTS_N_LAYER_DESC each
+    //     CP_OUTPUT_NORM, E0 [n_embd, n_vocab_t], CP_EMBD [n_embd, n_vocab_cp, n_cb-1], CP_HEAD [n_embd, n_vocab_cp, n_cb-1]
+    //     KV_K, KV_V for each talker layer                   f16 [n_head_kv*head_dim, kv_size]
+    //       one token per row, row pos at data + pos*nb1; a transposed V cache cannot be described: a libllama talker
+    //       context must run with flash attention enabled (otherwise its V cache is transposed, v_trans)
+    //     STATE                                              f32 [ggml_qwen3tts_frame_state_size()]
+    //   linear weights, E0, CP_EMBD and CP_HEAD: f32, f16, bf16 or q8_0, norm weights f32
+    //   linear weight layout is [ne0 = in, ne1 = out], CP layers have the talker's n_embd
+    //
+    // state (enum ggml_qwen3tts_state): k, P0, eos, codes, then h [n_embd] (talker output, output_norm applied),
+    //   logits0 [n_vocab_t] (talker codec logits), pen [n_vocab_t] (1: cb0 id already generated), then backend scratch
+    //
+    // one frame, pos = P0 + k:
+    //   cb0: penalize logits0 where pen != 0 (l < 0 ? l*penalty : l/penalty), -inf on [suppress_lo, suppress_hi) except eos,
+    //        -inf on eos while k < min_frames, then sample with top_k, temp, u[0]
+    //   eos (or eos already set): state.eos = 1, nothing else changes
+    //   CP: h at position 0 and E0[c0] at position 1, then CP_EMBD[g-1][c_g] at position g+1 for g = 1..n_cb-2,
+    //       c_{g+1} sampled from CP_HEAD[g]*norm(x) with top_k_cp, temp_cp, u[g+1]
+    //   talker: one step at pos with E0[c0] + sum_g CP_EMBD[g-1][c_g] + embd_add, K/V rounded to f16 into row pos
+    //   state: h, logits0 = the step's output, pen[c0] = 1, codes, k += 1
+    //   pos >= kv_size: the frame does not run (eos flag 2), nothing changes
+    //
+    // sampling: temp <= 0 is argmax (lowest id on ties), else the top_k ids by logit (lowest id on boundary ties, -inf never),
+    //   w_i = exp((l_i - max)/temp), the first id in ascending id order whose running sum of w exceeds u*sum(w)
+    //
+    // u:        f32 [n_cb], uniforms in [0, 1)
+    // embd_add: f32 [n_embd], added to the talker input
+    // dep:      can be NULL, the previous frame's result, only orders the graph
+    // arenas:   1..GGML_QWEN3TTS_MAX_ARENAS i8 tensors that alias whole backend buffers
+    // res:      f32 [4 + n_cb + n_embd + n_vocab_t]: eos flag (0, 1, 2), k used, c0, 0, codes, h, logits
+    //           the op writes the state and the talker KV cache rows inside the arenas
+    //
+    enum ggml_qwen3tts_hdr {
+        GGML_QWEN3TTS_HDR_VERSION,      // GGML_QWEN3TTS_VERSION
+        GGML_QWEN3TTS_HDR_N_LAYER_T,
+        GGML_QWEN3TTS_HDR_N_LAYER_CP,
+        GGML_QWEN3TTS_HDR_N_EMBD,
+        GGML_QWEN3TTS_HDR_N_HEAD,
+        GGML_QWEN3TTS_HDR_N_HEAD_KV,
+        GGML_QWEN3TTS_HDR_HEAD_DIM,
+        GGML_QWEN3TTS_HDR_N_FF_T,
+        GGML_QWEN3TTS_HDR_N_HEAD_CP,
+        GGML_QWEN3TTS_HDR_N_HEAD_KV_CP,
+        GGML_QWEN3TTS_HDR_HEAD_DIM_CP,
+        GGML_QWEN3TTS_HDR_N_FF_CP,
+        GGML_QWEN3TTS_HDR_N_VOCAB_T,
+        GGML_QWEN3TTS_HDR_N_VOCAB_CP,
+        GGML_QWEN3TTS_HDR_N_CB,
+        GGML_QWEN3TTS_HDR_KV_SIZE,
+        GGML_QWEN3TTS_HDR_EPS,          // f32 bits
+        GGML_QWEN3TTS_HDR_THETA_T,      // f32 bits
+        GGML_QWEN3TTS_HDR_THETA_CP,     // f32 bits
+        GGML_QWEN3TTS_HDR_N_DESC,
+        GGML_QWEN3TTS_HDR_SIZE = 24,    // 20..23 reserved (0)
+    };
+
+    enum ggml_qwen3tts_desc {
+        // per layer, talker and CP
+        GGML_QWEN3TTS_DESC_ATTN_NORM,
+        GGML_QWEN3TTS_DESC_Q,
+        GGML_QWEN3TTS_DESC_Q_NORM,      // [head_dim], shared by the heads
+        GGML_QWEN3TTS_DESC_K,
+        GGML_QWEN3TTS_DESC_K_NORM,
+        GGML_QWEN3TTS_DESC_V,
+        GGML_QWEN3TTS_DESC_O,
+        GGML_QWEN3TTS_DESC_FFN_NORM,
+        GGML_QWEN3TTS_DESC_GATE,
+        GGML_QWEN3TTS_DESC_UP,
+        GGML_QWEN3TTS_DESC_DOWN,
+        GGML_QWEN3TTS_N_LAYER_DESC,
+
+        GGML_QWEN3TTS_DESC_OUTPUT_NORM = GGML_QWEN3TTS_N_LAYER_DESC,
+        GGML_QWEN3TTS_DESC_OUTPUT,
+        GGML_QWEN3TTS_DESC_CP_OUTPUT_NORM,
+        GGML_QWEN3TTS_DESC_E0,
+        GGML_QWEN3TTS_DESC_CP_EMBD,
+        GGML_QWEN3TTS_DESC_CP_HEAD,
+        GGML_QWEN3TTS_DESC_KV_K,        // per talker layer
+        GGML_QWEN3TTS_DESC_KV_V,        // per talker layer
+        GGML_QWEN3TTS_DESC_STATE,
+    };
+
+    enum ggml_qwen3tts_state {
+        GGML_QWEN3TTS_STATE_K     = 0,  // frame index in the utterance
+        GGML_QWEN3TTS_STATE_P0    = 1,  // prompt length
+        GGML_QWEN3TTS_STATE_EOS   = 2,
+        GGML_QWEN3TTS_STATE_CODES = 4,  // GGML_QWEN3TTS_MAX_CB codes
+        GGML_QWEN3TTS_STATE_H     = 36, // h [n_embd], logits0 [n_vocab_t], pen [n_vocab_t], scratch
+    };
+
+    #define GGML_QWEN3TTS_VERSION    1
+    #define GGML_QWEN3TTS_DESC_SIZE  12
+    #define GGML_QWEN3TTS_MAX_CB     32
+    #define GGML_QWEN3TTS_MAX_ARENAS 6
+
+    // number of descriptors of a plan, hdr is the plan header
+    GGML_API int ggml_qwen3tts_n_desc(const int32_t * hdr);
+
+    // index of a descriptor in the plan
+    // il: the layer of a per layer kind (a CP layer when cp is true) or of KV_K/KV_V, else ignored
+    GGML_API int ggml_qwen3tts_desc_index(const int32_t * hdr, enum ggml_qwen3tts_desc kind, bool cp, int il);
+
+    // floats of the STATE region: the persistent part plus the scratch of any backend
+    GGML_API int64_t ggml_qwen3tts_frame_state_size(const int32_t * plan_header);
+
+    // largest float vector a backend stages per block (gemv inputs of both CP tokens, sampling keys)
+    GGML_API int32_t ggml_qwen3tts_frame_max_vec(const int32_t * plan_header);
+
+    GGML_API struct ggml_tensor * ggml_qwen3tts_frame(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * plan,
+            struct ggml_tensor  * u,
+            struct ggml_tensor  * embd_add,
+            struct ggml_tensor  * dep,
+            struct ggml_tensor ** arenas,
+            int                   n_arenas,
+            int32_t               n_vocab_t,
+            int32_t               top_k,
+            float                 temp,
+            int32_t               top_k_cp,
+            float                 temp_cp,
+            float                 penalty,
+            int32_t               min_frames,
+            int32_t               eos,
+            int32_t               suppress_lo,
+            int32_t               suppress_hi);
 
     // custom operators
 

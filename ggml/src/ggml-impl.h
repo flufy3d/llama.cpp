@@ -215,6 +215,12 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
     ((float *)(tensor->op_params))[i] = value;
 }
 
+// GGML_OP_QWEN3TTS_FRAME
+//   op params: 0 n_arenas, 1 top_k, 2 temp, 3 top_k_cp, 4 temp_cp, 5 penalty, 6 min_frames, 7 eos,
+//              8 suppress_lo, 9 suppress_hi, 10 max_vec (0: unknown at graph build, the backend uses a fixed budget)
+//   split-K chunks per head of the talker attention, part of ggml_qwen3tts_frame_state_size()
+#define GGML_QWEN3TTS_MAX_CHUNKS 32
+
 struct ggml_map_custom1_op_params {
     ggml_custom1_op_t  fun;
     int                n_tasks;

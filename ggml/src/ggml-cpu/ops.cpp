@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -12756,4 +12757,582 @@ void ggml_compute_forward_lightning_indexer(
             }
         }
     }
+}
+
+// ggml_compute_forward_qwen3tts_frame
+
+namespace {
+
+// a weight, KV cache or state region located by a plan descriptor
+struct q3t_region {
+    char *    data;
+    ggml_type type;
+    int64_t   ne0;
+    int64_t   ne1;
+    int64_t   ne2;
+    size_t    nb1;
+    size_t    nb2;
+
+    char * row(int64_t r, int64_t z = 0) const {
+        return data + z*nb2 + r*nb1;
+    }
+};
+
+struct q3t_dims {
+    int64_t n_embd;
+    int     n_head;
+    int     n_head_kv;
+    int     hd;
+    int64_t n_ff;
+};
+
+// K/V rows of one layer, f16 (talker cache) or f32 (CP scratch)
+struct q3t_kv {
+    char * k;
+    char * v;
+    size_t nbk;
+    size_t nbv;
+    bool   f16;
+};
+
+struct q3t_tmp {
+    std::vector<float> row, xn, q, k, v, o, y, g, u, s, kr, vr;
+};
+
+static float q3t_f32(int32_t bits) {
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static int64_t q3t_i64(int32_t lo, int32_t hi) {
+    return (int64_t) (((uint64_t) (uint32_t) hi << 32) | (uint32_t) lo);
+}
+
+static q3t_region q3t_get_region(const ggml_tensor * dst, const int32_t * plan, int i) {
+    const int32_t * d = plan + GGML_QWEN3TTS_HDR_SIZE + GGML_QWEN3TTS_DESC_SIZE*i;
+
+    const int n_arenas = ggml_get_op_params_i32(dst, 0);
+    GGML_ASSERT(d[0] >= 0 && d[0] < n_arenas);
+    GGML_ASSERT(d[1] >= 0 && d[1] < GGML_TYPE_COUNT);
+
+    const ggml_tensor * arena = dst->src[4 + d[0]];
+
+    q3t_region r;
+    r.type = (ggml_type) d[1];
+    r.ne0  = d[2];
+    r.ne1  = d[3];
+    r.ne2  = d[4];
+    r.nb1  = (size_t) q3t_i64(d[8],  d[9]);
+    r.nb2  = (size_t) q3t_i64(d[10], d[11]);
+
+    const int64_t offs = q3t_i64(d[6], d[7]);
+    GGML_ASSERT(d[5] == 0); // reserved
+    GGML_ASSERT(offs >= 0 && r.ne0 > 0 && r.ne1 > 0 && r.ne2 > 0);
+    GGML_ASSERT(r.ne0 % ggml_blck_size(r.type) == 0);
+
+    // the last byte of the region must be inside the arena
+    const size_t size = (r.ne2 - 1)*r.nb2 + (r.ne1 - 1)*r.nb1 + ggml_row_size(r.type, r.ne0);
+    GGML_ASSERT((size_t) offs + size <= ggml_nbytes(arena));
+
+    r.data = (char *) arena->data + offs;
+
+    // the alignment the CUDA kernel needs (f32 loads of 4 bytes, f16/bf16/q8_0 loads of 2), so both backends accept
+    // the same plans
+    const size_t align = r.type == GGML_TYPE_F32 ? 4 : 2;
+    GGML_ASSERT((uintptr_t) r.data % align == 0 && r.nb1 % align == 0 && r.nb2 % align == 0);
+
+    return r;
+}
+
+static void q3t_check_lin(const q3t_region & r, int64_t ne0, int64_t ne1, int64_t ne2 = 1) {
+    GGML_ASSERT(r.type == GGML_TYPE_F32 || r.type == GGML_TYPE_F16 || r.type == GGML_TYPE_BF16 || r.type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(r.ne0 == ne0 && r.ne1 == ne1 && r.ne2 == ne2);
+}
+
+static void q3t_check_norm(const q3t_region & r, int64_t n) {
+    GGML_ASSERT(r.type == GGML_TYPE_F32 && r.ne0 == n && r.ne1 == 1 && r.ne2 == 1);
+}
+
+// row r of slice z as floats
+static void q3t_get_row(const q3t_region & m, int64_t r, int64_t z, float * y) {
+    const char * x = m.row(r, z);
+    if (m.type == GGML_TYPE_F32) {
+        memcpy(y, x, m.ne0*sizeof(float));
+    } else {
+        ggml_get_type_traits(m.type)->to_float(x, y, m.ne0);
+    }
+}
+
+// y[r] = dot(row r of slice z, x)
+static void q3t_gemv(const q3t_region & m, int64_t z, const float * x, float * y, q3t_tmp & t) {
+    t.row.resize(m.ne0);
+    for (int64_t r = 0; r < m.ne1; ++r) {
+        q3t_get_row(m, r, z, t.row.data());
+        float sum = 0.0f;
+        for (int64_t i = 0; i < m.ne0; ++i) {
+            sum += t.row[i]*x[i];
+        }
+        y[r] = sum;
+    }
+}
+
+static void q3t_rms_norm(const float * x, const float * w, int64_t n, float eps, float * y) {
+    float sum = 0.0f;
+    for (int64_t i = 0; i < n; ++i) {
+        sum += x[i]*x[i];
+    }
+    const float scale = 1.0f/sqrtf(sum/(float) n + eps);
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = (x[i]*scale)*w[i];
+    }
+}
+
+// cos/sin pairs of NeoX RoPE at position p
+static void q3t_rope_cs(int p, float theta_base, int hd, float * cs) {
+    for (int i = 0; i < hd/2; ++i) {
+        const float theta = (float) p*powf(theta_base, -2.0f*(float) i/(float) hd);
+        cs[2*i + 0] = cosf(theta);
+        cs[2*i + 1] = sinf(theta);
+    }
+}
+
+static void q3t_rope(float * x, int hd, const float * cs) {
+    for (int i = 0; i < hd/2; ++i) {
+        const float a = x[i];
+        const float b = x[i + hd/2];
+        x[i]        = a*cs[2*i + 0] - b*cs[2*i + 1];
+        x[i + hd/2] = a*cs[2*i + 1] + b*cs[2*i + 0];
+    }
+}
+
+static void q3t_kv_store(const q3t_kv & kv, int row, const float * k, const float * v, int64_t n) {
+    if (kv.f16) {
+        ggml_fp16_t * kr = (ggml_fp16_t *) (kv.k + row*kv.nbk);
+        ggml_fp16_t * vr = (ggml_fp16_t *) (kv.v + row*kv.nbv);
+        for (int64_t i = 0; i < n; ++i) {
+            kr[i] = GGML_CPU_FP32_TO_FP16(k[i]);
+            vr[i] = GGML_CPU_FP32_TO_FP16(v[i]);
+        }
+    } else {
+        memcpy(kv.k + row*kv.nbk, k, n*sizeof(float));
+        memcpy(kv.v + row*kv.nbv, v, n*sizeof(float));
+    }
+}
+
+static void q3t_kv_load(const char * base, size_t nb, bool f16, int row, int64_t n, float * y) {
+    if (f16) {
+        const ggml_fp16_t * x = (const ggml_fp16_t *) (base + row*nb);
+        for (int64_t i = 0; i < n; ++i) {
+            y[i] = GGML_CPU_FP16_TO_FP32(x[i]);
+        }
+    } else {
+        memcpy(y, base + row*nb, n*sizeof(float));
+    }
+}
+
+// one transformer layer for one token at position pos: writes K/V row pos, attends to rows 0..pos
+static void q3t_layer(const q3t_region * w, const q3t_dims & d, float eps, const float * cs, int pos,
+        const q3t_kv & kv, float * x, q3t_tmp & t) {
+    const int     hd    = d.hd;
+    const int64_t n_q   = (int64_t) d.n_head*hd;
+    const int64_t n_kv  = (int64_t) d.n_head_kv*hd;
+    const int     n_gqa = d.n_head/d.n_head_kv;
+    const int     n_row = pos + 1;
+
+    const float kq_scale = 1.0f/sqrtf((float) hd);
+
+    t.xn.resize(d.n_embd);
+    t.q.resize(n_q);
+    t.k.resize(n_kv);
+    t.v.resize(n_kv);
+    t.o.resize(n_q);
+    t.y.resize(d.n_embd);
+    t.g.resize(d.n_ff);
+    t.u.resize(d.n_ff);
+    t.s.resize(n_row);
+    t.kr.resize(n_row*n_kv);
+    t.vr.resize(n_row*n_kv);
+
+    q3t_rms_norm(x, (const float *) w[GGML_QWEN3TTS_DESC_ATTN_NORM].data, d.n_embd, eps, t.xn.data());
+    q3t_gemv(w[GGML_QWEN3TTS_DESC_Q], 0, t.xn.data(), t.q.data(), t);
+    q3t_gemv(w[GGML_QWEN3TTS_DESC_K], 0, t.xn.data(), t.k.data(), t);
+    q3t_gemv(w[GGML_QWEN3TTS_DESC_V], 0, t.xn.data(), t.v.data(), t);
+
+    const float * q_norm = (const float *) w[GGML_QWEN3TTS_DESC_Q_NORM].data;
+    const float * k_norm = (const float *) w[GGML_QWEN3TTS_DESC_K_NORM].data;
+    for (int h = 0; h < d.n_head; ++h) {
+        q3t_rms_norm(t.q.data() + h*hd, q_norm, hd, eps, t.q.data() + h*hd);
+        q3t_rope(t.q.data() + h*hd, hd, cs);
+    }
+    for (int h = 0; h < d.n_head_kv; ++h) {
+        q3t_rms_norm(t.k.data() + h*hd, k_norm, hd, eps, t.k.data() + h*hd);
+        q3t_rope(t.k.data() + h*hd, hd, cs);
+    }
+
+    // the current row goes through the cache, so a f16 cache rounds it before it is used
+    q3t_kv_store(kv, pos, t.k.data(), t.v.data(), n_kv);
+    for (int j = 0; j < n_row; ++j) {
+        q3t_kv_load(kv.k, kv.nbk, kv.f16, j, n_kv, t.kr.data() + j*n_kv);
+        q3t_kv_load(kv.v, kv.nbv, kv.f16, j, n_kv, t.vr.data() + j*n_kv);
+    }
+
+    for (int h = 0; h < d.n_head; ++h) {
+        const int64_t off = (int64_t) (h/n_gqa)*hd;
+        const float * q   = t.q.data() + h*hd;
+
+        float m = -INFINITY;
+        for (int j = 0; j < n_row; ++j) {
+            const float * kj = t.kr.data() + j*n_kv + off;
+            float s = 0.0f;
+            for (int i = 0; i < hd; ++i) {
+                s += q[i]*kj[i];
+            }
+            t.s[j] = s*kq_scale;
+            m = std::max(m, t.s[j]);
+        }
+
+        float sum = 0.0f;
+        for (int j = 0; j < n_row; ++j) {
+            t.s[j] = expf(t.s[j] - m);
+            sum += t.s[j];
+        }
+
+        for (int i = 0; i < hd; ++i) {
+            float acc = 0.0f;
+            for (int j = 0; j < n_row; ++j) {
+                acc += t.s[j]*t.vr[j*n_kv + off + i];
+            }
+            t.o[h*hd + i] = acc/sum;
+        }
+    }
+
+    q3t_gemv(w[GGML_QWEN3TTS_DESC_O], 0, t.o.data(), t.y.data(), t);
+    for (int64_t i = 0; i < d.n_embd; ++i) {
+        x[i] += t.y[i];
+    }
+
+    q3t_rms_norm(x, (const float *) w[GGML_QWEN3TTS_DESC_FFN_NORM].data, d.n_embd, eps, t.xn.data());
+    q3t_gemv(w[GGML_QWEN3TTS_DESC_GATE], 0, t.xn.data(), t.g.data(), t);
+    q3t_gemv(w[GGML_QWEN3TTS_DESC_UP],   0, t.xn.data(), t.u.data(), t);
+    for (int64_t i = 0; i < d.n_ff; ++i) {
+        t.g[i] = (t.g[i]/(1.0f + expf(-t.g[i])))*t.u[i];
+    }
+
+    q3t_gemv(w[GGML_QWEN3TTS_DESC_DOWN], 0, t.g.data(), t.y.data(), t);
+    for (int64_t i = 0; i < d.n_embd; ++i) {
+        x[i] += t.y[i];
+    }
+}
+
+// the sampling of GGML_OP_QWEN3TTS_FRAME, see ggml.h; NaN counts as -inf
+static int q3t_sample(const float * logits, int n, int top_k, float temp, float u, std::vector<int> & ids) {
+    auto val = [&](int i) {
+        return std::isnan(logits[i]) ? -INFINITY : logits[i];
+    };
+
+    int best = 0;
+    for (int i = 1; i < n; ++i) {
+        if (val(i) > val(best)) {
+            best = i;
+        }
+    }
+
+    ids.clear();
+    for (int i = 0; i < n; ++i) {
+        if (val(i) > -INFINITY) {
+            ids.push_back(i);
+        }
+    }
+
+    if (temp <= 0.0f || ids.empty()) {
+        return best;
+    }
+
+    const int n_fin = (int) ids.size();
+    if (top_k > 0 && top_k < n_fin) {
+        // the top_k ids by value, the lowest ids win the ties at the boundary, then back to ascending id order
+        std::partial_sort(ids.begin(), ids.begin() + top_k, ids.end(), [&](int a, int b) {
+            return val(a) > val(b) || (val(a) == val(b) && a < b);
+        });
+        ids.resize(top_k);
+        std::sort(ids.begin(), ids.end());
+    }
+
+    const float m = val(best);
+
+    float sum = 0.0f;
+    for (int i : ids) {
+        sum += expf((val(i) - m)/temp);
+    }
+
+    const float thr = u*sum;
+    float cum = 0.0f;
+    for (int i : ids) {
+        cum += expf((val(i) - m)/temp);
+        if (cum > thr) {
+            return i;
+        }
+    }
+
+    return ids.back();
+}
+
+} // namespace
+
+void ggml_compute_forward_qwen3tts_frame(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    const ggml_tensor * plan_t     = dst->src[0];
+    const ggml_tensor * u_t        = dst->src[1];
+    const ggml_tensor * embd_add_t = dst->src[2];
+
+    const int32_t * plan = (const int32_t *) plan_t->data;
+    const float   * u    = (const float   *) u_t->data;
+    const float   * eadd = (const float   *) embd_add_t->data;
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+    GGML_ASSERT(plan[GGML_QWEN3TTS_HDR_VERSION] == GGML_QWEN3TTS_VERSION);
+
+    const int   n_layer_t  = plan[GGML_QWEN3TTS_HDR_N_LAYER_T];
+    const int   n_layer_cp = plan[GGML_QWEN3TTS_HDR_N_LAYER_CP];
+    const int   n_vocab_t  = plan[GGML_QWEN3TTS_HDR_N_VOCAB_T];
+    const int   n_vocab_cp = plan[GGML_QWEN3TTS_HDR_N_VOCAB_CP];
+    const int   n_cb       = plan[GGML_QWEN3TTS_HDR_N_CB];
+    const int   kv_size    = plan[GGML_QWEN3TTS_HDR_KV_SIZE];
+    const float eps        = q3t_f32(plan[GGML_QWEN3TTS_HDR_EPS]);
+    const float theta_t    = q3t_f32(plan[GGML_QWEN3TTS_HDR_THETA_T]);
+    const float theta_cp   = q3t_f32(plan[GGML_QWEN3TTS_HDR_THETA_CP]);
+
+    const q3t_dims dt = {
+        plan[GGML_QWEN3TTS_HDR_N_EMBD], plan[GGML_QWEN3TTS_HDR_N_HEAD], plan[GGML_QWEN3TTS_HDR_N_HEAD_KV],
+        plan[GGML_QWEN3TTS_HDR_HEAD_DIM], plan[GGML_QWEN3TTS_HDR_N_FF_T],
+    };
+    const q3t_dims dc = {
+        plan[GGML_QWEN3TTS_HDR_N_EMBD], plan[GGML_QWEN3TTS_HDR_N_HEAD_CP], plan[GGML_QWEN3TTS_HDR_N_HEAD_KV_CP],
+        plan[GGML_QWEN3TTS_HDR_HEAD_DIM_CP], plan[GGML_QWEN3TTS_HDR_N_FF_CP],
+    };
+    const int64_t n_embd = dt.n_embd;
+
+    GGML_ASSERT(n_layer_t > 0 && n_layer_cp > 0 && n_embd > 0 && kv_size > 0);
+    GGML_ASSERT(n_cb >= 2 && n_cb <= GGML_QWEN3TTS_MAX_CB && n_cb == ggml_nelements(u_t));
+    GGML_ASSERT(n_embd == ggml_nelements(embd_add_t));
+    GGML_ASSERT(n_vocab_t > 0 && n_vocab_cp > 0 && dst->ne[0] == 4 + n_cb + n_embd + n_vocab_t);
+    for (const q3t_dims & d : { dt, dc }) {
+        GGML_ASSERT(d.n_head > 0 && d.n_head_kv > 0 && d.n_head % d.n_head_kv == 0);
+        GGML_ASSERT(d.hd > 0 && d.hd % 2 == 0 && d.n_ff > 0);
+    }
+    GGML_ASSERT(plan[GGML_QWEN3TTS_HDR_N_DESC] == ggml_qwen3tts_n_desc(plan));
+    GGML_ASSERT(ggml_nelements(plan_t) >= GGML_QWEN3TTS_HDR_SIZE + GGML_QWEN3TTS_DESC_SIZE*ggml_qwen3tts_n_desc(plan));
+
+    // locate and check every region
+    auto region = [&](ggml_qwen3tts_desc kind, bool cp, int il) {
+        return q3t_get_region(dst, plan, ggml_qwen3tts_desc_index(plan, kind, cp, il));
+    };
+
+    std::vector<q3t_region> wt(n_layer_t*GGML_QWEN3TTS_N_LAYER_DESC);
+    std::vector<q3t_region> wc(n_layer_cp*GGML_QWEN3TTS_N_LAYER_DESC);
+    for (int cp = 0; cp < 2; ++cp) {
+        const q3t_dims & d = cp ? dc : dt;
+        const int64_t n_q  = (int64_t) d.n_head*d.hd;
+        const int64_t n_kv = (int64_t) d.n_head_kv*d.hd;
+        for (int il = 0; il < (cp ? n_layer_cp : n_layer_t); ++il) {
+            q3t_region * w = (cp ? wc.data() : wt.data()) + il*GGML_QWEN3TTS_N_LAYER_DESC;
+            for (int i = 0; i < GGML_QWEN3TTS_N_LAYER_DESC; ++i) {
+                w[i] = region((ggml_qwen3tts_desc) i, cp, il);
+            }
+            q3t_check_norm(w[GGML_QWEN3TTS_DESC_ATTN_NORM], n_embd);
+            q3t_check_lin (w[GGML_QWEN3TTS_DESC_Q],         n_embd, n_q);
+            q3t_check_norm(w[GGML_QWEN3TTS_DESC_Q_NORM],    d.hd);
+            q3t_check_lin (w[GGML_QWEN3TTS_DESC_K],         n_embd, n_kv);
+            q3t_check_norm(w[GGML_QWEN3TTS_DESC_K_NORM],    d.hd);
+            q3t_check_lin (w[GGML_QWEN3TTS_DESC_V],         n_embd, n_kv);
+            q3t_check_lin (w[GGML_QWEN3TTS_DESC_O],         n_q,    n_embd);
+            q3t_check_norm(w[GGML_QWEN3TTS_DESC_FFN_NORM],  n_embd);
+            q3t_check_lin (w[GGML_QWEN3TTS_DESC_GATE],      n_embd, d.n_ff);
+            q3t_check_lin (w[GGML_QWEN3TTS_DESC_UP],        n_embd, d.n_ff);
+            q3t_check_lin (w[GGML_QWEN3TTS_DESC_DOWN],      d.n_ff, n_embd);
+        }
+    }
+
+    const q3t_region out_norm = region(GGML_QWEN3TTS_DESC_OUTPUT_NORM,    false, 0);
+    const q3t_region out_w    = region(GGML_QWEN3TTS_DESC_OUTPUT,         false, 0);
+    const q3t_region cp_norm  = region(GGML_QWEN3TTS_DESC_CP_OUTPUT_NORM, false, 0);
+    const q3t_region e0       = region(GGML_QWEN3TTS_DESC_E0,             false, 0);
+    const q3t_region cp_embd  = region(GGML_QWEN3TTS_DESC_CP_EMBD,        false, 0);
+    const q3t_region cp_head  = region(GGML_QWEN3TTS_DESC_CP_HEAD,        false, 0);
+    const q3t_region state    = region(GGML_QWEN3TTS_DESC_STATE,          false, 0);
+
+    q3t_check_norm(out_norm, n_embd);
+    q3t_check_lin (out_w,    n_embd, n_vocab_t);
+    q3t_check_norm(cp_norm,  n_embd);
+    q3t_check_lin (e0,       n_embd, n_vocab_t);
+    q3t_check_lin (cp_embd,  n_embd, n_vocab_cp, n_cb - 1);
+    q3t_check_lin (cp_head,  n_embd, n_vocab_cp, n_cb - 1);
+
+    GGML_ASSERT(state.type == GGML_TYPE_F32 && state.ne0 >= ggml_qwen3tts_frame_state_size(plan));
+
+    std::vector<q3t_kv> kv_t(n_layer_t);
+    for (int il = 0; il < n_layer_t; ++il) {
+        const q3t_region kr = region(GGML_QWEN3TTS_DESC_KV_K, false, il);
+        const q3t_region vr = region(GGML_QWEN3TTS_DESC_KV_V, false, il);
+        for (const q3t_region & r : { kr, vr }) {
+            GGML_ASSERT(r.type == GGML_TYPE_F16 && r.ne0 == (int64_t) dt.n_head_kv*dt.hd && r.ne1 == kv_size);
+        }
+        kv_t[il] = { kr.data, vr.data, kr.nb1, vr.nb1, true };
+    }
+
+    const int32_t top_k       = ggml_get_op_params_i32(dst, 1);
+    const float   temp        = ggml_get_op_params_f32(dst, 2);
+    const int32_t top_k_cp    = ggml_get_op_params_i32(dst, 3);
+    const float   temp_cp     = ggml_get_op_params_f32(dst, 4);
+    const float   penalty     = ggml_get_op_params_f32(dst, 5);
+    const int32_t min_frames  = ggml_get_op_params_i32(dst, 6);
+    const int32_t eos         = ggml_get_op_params_i32(dst, 7);
+    const int32_t suppress_lo = ggml_get_op_params_i32(dst, 8);
+    const int32_t suppress_hi = ggml_get_op_params_i32(dst, 9);
+
+    float * st      = (float *) state.data;
+    float * h       = st + GGML_QWEN3TTS_STATE_H;
+    float * logits0 = h + n_embd;
+    float * pen     = logits0 + n_vocab_t;
+
+    const int k   = (int) st[GGML_QWEN3TTS_STATE_K];
+    const int pos = (int) st[GGML_QWEN3TTS_STATE_P0] + k;
+    GGML_ASSERT(k >= 0 && pos >= 0);
+
+    float * out   = (float *) dst->data;
+    float * out_h = out + 4 + n_cb;
+    float * out_l = out_h + n_embd;
+
+    // eos (flag 1) or a full KV cache (flag 2): the result echoes the state
+    auto stop = [&](int flag) {
+        out[0] = (float) flag;
+        out[1] = (float) k;
+        out[2] = flag == 1 ? (float) eos : 0.0f;
+        out[3] = 0.0f;
+        for (int i = 0; i < n_cb; ++i) {
+            out[4 + i] = i == 0 && flag == 1 ? (float) eos : 0.0f;
+        }
+        memcpy(out_h, h,       n_embd*sizeof(float));
+        memcpy(out_l, logits0, n_vocab_t*sizeof(float));
+    };
+
+    if (st[GGML_QWEN3TTS_STATE_EOS] != 0.0f) {
+        stop(1);
+        return;
+    }
+
+    q3t_tmp t;
+    std::vector<int> ids;
+    std::vector<float> logits(std::max(n_vocab_t, n_vocab_cp));
+
+    // cb0
+    for (int i = 0; i < n_vocab_t; ++i) {
+        float l = logits0[i];
+        if (pen[i] != 0.0f) {
+            l = l < 0.0f ? l*penalty : l/penalty;
+        }
+        if ((i >= suppress_lo && i < suppress_hi && i != eos) || (i == eos && k < min_frames)) {
+            l = -INFINITY;
+        }
+        logits[i] = l;
+    }
+
+    int codes[GGML_QWEN3TTS_MAX_CB] = { 0 };
+    codes[0] = q3t_sample(logits.data(), n_vocab_t, top_k, temp, u[0], ids);
+
+    if (codes[0] == eos) {
+        st[GGML_QWEN3TTS_STATE_EOS] = 1.0f;
+        stop(1);
+        return;
+    }
+
+    if (pos >= kv_size) {
+        stop(2);
+        return;
+    }
+
+    std::vector<float> cs_t(dt.hd);
+    std::vector<float> cs_cp(n_cb*dc.hd);
+    q3t_rope_cs(pos, theta_t, dt.hd, cs_t.data());
+    for (int p = 0; p < n_cb; ++p) {
+        q3t_rope_cs(p, theta_cp, dc.hd, cs_cp.data() + p*dc.hd);
+    }
+
+    // CP K/V, fresh every frame
+    const int64_t n_kv_cp = (int64_t) dc.n_head_kv*dc.hd;
+    std::vector<float> cp_k(n_layer_cp*n_cb*n_kv_cp);
+    std::vector<float> cp_v(n_layer_cp*n_cb*n_kv_cp);
+    std::vector<q3t_kv> kv_cp(n_layer_cp);
+    for (int il = 0; il < n_layer_cp; ++il) {
+        kv_cp[il] = { (char *) (cp_k.data() + il*n_cb*n_kv_cp), (char *) (cp_v.data() + il*n_cb*n_kv_cp),
+                      n_kv_cp*sizeof(float), n_kv_cp*sizeof(float), false };
+    }
+
+    std::vector<float> x(n_embd);
+    std::vector<float> xn(n_embd);
+
+    auto cp_forward = [&](int p) {
+        for (int il = 0; il < n_layer_cp; ++il) {
+            q3t_layer(wc.data() + il*GGML_QWEN3TTS_N_LAYER_DESC, dc, eps, cs_cp.data() + p*dc.hd, p, kv_cp[il], x.data(), t);
+        }
+    };
+
+    for (int g = 0; g < n_cb - 1; ++g) {
+        if (g == 0) {
+            // h at position 0 only seeds the CP cache, E0[c0] at position 1 gives c1
+            memcpy(x.data(), h, n_embd*sizeof(float));
+            cp_forward(0);
+            q3t_get_row(e0, codes[0], 0, x.data());
+            cp_forward(1);
+        } else {
+            q3t_get_row(cp_embd, codes[g], g - 1, x.data());
+            cp_forward(g + 1);
+        }
+
+        q3t_rms_norm(x.data(), (const float *) cp_norm.data, n_embd, eps, xn.data());
+        q3t_gemv(cp_head, g, xn.data(), logits.data(), t);
+
+        codes[g + 1] = q3t_sample(logits.data(), n_vocab_cp, top_k_cp, temp_cp, u[g + 1], ids);
+    }
+
+    // talker input: the sum of the code embeddings plus embd_add
+    std::vector<float> row(n_embd);
+    q3t_get_row(e0, codes[0], 0, x.data());
+    for (int g = 1; g < n_cb; ++g) {
+        q3t_get_row(cp_embd, codes[g], g - 1, row.data());
+        for (int64_t i = 0; i < n_embd; ++i) {
+            x[i] += row[i];
+        }
+    }
+    for (int64_t i = 0; i < n_embd; ++i) {
+        x[i] += eadd[i];
+    }
+
+    for (int il = 0; il < n_layer_t; ++il) {
+        q3t_layer(wt.data() + il*GGML_QWEN3TTS_N_LAYER_DESC, dt, eps, cs_t.data(), pos, kv_t[il], x.data(), t);
+    }
+
+    q3t_rms_norm(x.data(), (const float *) out_norm.data, n_embd, eps, h);
+    q3t_gemv(out_w, 0, h, logits0, t);
+
+    memcpy(out_h, h,       n_embd*sizeof(float));
+    memcpy(out_l, logits0, n_vocab_t*sizeof(float));
+
+    out[0] = 0.0f;
+    out[1] = (float) k;
+    out[2] = (float) codes[0];
+    out[3] = 0.0f;
+    for (int i = 0; i < n_cb; ++i) {
+        out[4 + i] = (float) codes[i];
+        st[GGML_QWEN3TTS_STATE_CODES + i] = (float) codes[i];
+    }
+
+    pen[codes[0]] = 1.0f;
+    st[GGML_QWEN3TTS_STATE_K] = (float) (k + 1);
 }
