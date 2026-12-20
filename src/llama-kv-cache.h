@@ -163,6 +163,9 @@ public:
 
     bool get_has_shift() const;
 
+    // the value tensors are stored transposed (the cache was made without flash attention)
+    bool get_v_trans() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 

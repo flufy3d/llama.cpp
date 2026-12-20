@@ -123,6 +123,10 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
+// layout of a KV cache: 1 if the value tensors are stored transposed (made without flash attention), 0 if not,
+// -1 if mem is not a single KV cache
+LLAMA_API int32_t llama_memory_v_trans(const llama_memory_t mem);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);

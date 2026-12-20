@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -1274,6 +1275,10 @@ bool llama_kv_cache::get_has_shift() const {
     }
 
     return result;
+}
+
+bool llama_kv_cache::get_v_trans() const {
+    return v_trans;
 }
 
 ggml_type llama_kv_cache::type_k() const {
@@ -3270,4 +3275,12 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+int32_t llama_memory_v_trans(const llama_memory_t mem) {
+    const auto * kv = dynamic_cast<const llama_kv_cache *>(mem);
+    if (kv == nullptr) {
+        return -1;
+    }
+    return kv->get_v_trans() ? 1 : 0;
 }
