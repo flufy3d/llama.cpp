@@ -622,6 +622,7 @@ void mtmd_audio_preprocessor_qwen3a::initialize() {
     mel_config.sample_rate      = hparams.audio_sample_rate;
     mel_config.no_padding       = true; // reflection padding applied in preprocess()
     mel_config.use_natural_log  = false; // log10
+    mel_config.mel_floor        = 1e-10f; // WhisperFeatureExtractor: log10(max(mel, 1e-10)), before the max-8 clamp
     mel_config.cache            = &cache;
 }
 
