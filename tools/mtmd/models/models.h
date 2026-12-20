@@ -436,8 +436,9 @@ struct mtmd_graph_qwen3tts_spkenc : mtmd_graph {
 };
 
 struct mtmd_graph_qwen3tts_gen : mtmd_graph {
-    mtmd_graph_qwen3tts_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process, int top_k, float top_p)
-        : mtmd_graph(ctx, img), gen_process(gen_process), top_k(top_k), top_p(top_p) {}
+    mtmd_graph_qwen3tts_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process,
+                            int top_k, float top_p, float temp, int n_wav_frames)
+        : mtmd_graph(ctx, img), gen_process(gen_process), top_k(top_k), top_p(top_p), temp(temp), n_wav_frames(n_wav_frames) {}
     ggml_cgraph * build() override;
 
     // MTMD_SUBCTX_GEN_PROCESS_TOKENIZE: reference clip -> codes and their talker input rows
@@ -456,21 +457,27 @@ struct mtmd_graph_qwen3tts_gen : mtmd_graph {
     // which sub-graph build() constructs, fixed at graph-build time
     mtmd_subctx_gen_process gen_process;
 
-    // sampling params, fixed at graph-build time (GEN_CODE only)
+    // sampling params, fixed at graph-build time (GEN_CODE only), temp <= 0 is greedy
     int   top_k;
     float top_p;
+    float temp;
+
+    // frames of the GEN_WAV batch; the decoder state carries across batches of any size
+    int n_wav_frames;
 
     //
     // code_gen: backbone hidden state + sampled code0 -> 16 RVQ codes
     // MTP-style code predictor, one token per codebook
     //
     struct code_gen : mtmd_graph {
-        code_gen(const mtmd_graph & parent, int top_k, float top_p)
-            : mtmd_graph(parent), top_k(top_k), top_p(top_p) {}
+        // temp scales the logits before the draw, <= 0 takes the argmax instead
+        code_gen(const mtmd_graph & parent, int top_k, float top_p, float temp = 1.0f)
+            : mtmd_graph(parent), top_k(top_k), top_p(top_p), temp(temp) {}
         ggml_cgraph * build() override { GGML_ABORT("call prefill()/step() instead"); }
 
         int   top_k;
         float top_p;
+        float temp;
 
         ggml_tensor * cache_set(ggml_tensor * cache, int row_idx, ggml_tensor * value) const;
         ggml_tensor * do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const;

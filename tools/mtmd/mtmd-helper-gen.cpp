@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -125,6 +127,8 @@ public:
     virtual int32_t get_output(int32_t * out_sample_rate, const char ** out_data, size_t * out_data_len, int64_t * out_n_samples) = 0;
     // forces any buffered codes through code2wav now, regardless of window_frames
     virtual int32_t flush() = 0;
+    // codes of the frame made by the last step_gen(), see mtmd_helper_gen_audio_get_codes()
+    virtual const int32_t * get_codes(size_t * n_codes) const { *n_codes = 0; return nullptr; }
     // continuing a sequence (inp->n_past > 0) with the model's own text/audio switching
     virtual bool supports_continue() const { return false; }
     // mtmd_helper_gen_audio_inp::speed and loudness other than the defaults
@@ -194,8 +198,13 @@ protected:
     mtmd::gen_state_ptr gen_state;
 };
 
-// Qwen3-TTS: backbone samples codec_0, code_predictor gives the other 15 codebooks,
+// Qwen3-TTS: the backbone (talker) gives codebook 0, code_predictor the other 15 codebooks,
 // then code2wav decodes them to PCM
+//
+// the prompt follows the upstream generate() with non_streaming_mode=False (the voice-clone default):
+// only the head of the text is in the prompt, the rest rides on the first frames, one text row per frame
+// codebook 0 is sampled here when step_gen() gets LLAMA_TOKEN_NULL, with the upstream logits processors:
+// repetition penalty, suppressed control codes, no EOS before 2 frames, temperature, top-k, top-p
 class qwen3tts_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
 public:
     using mtmd_gen_audio_pipeline::mtmd_gen_audio_pipeline;
@@ -203,11 +212,11 @@ public:
     void reset() override {
         seq_id = 0;
         pos = 0;
+        n_frames = 0;
         codes_buf.clear();
-        next_window_frames = window_frames;
         gen_state.reset();
         audio_pcm.clear();
-        overlay.clear();
+        trail.clear();
         h_state_buf.clear();
         out_buf.clear();
         prompt_embd_buf.clear();
@@ -217,6 +226,8 @@ public:
         stream = false;
         pcm_sent = 0;
         wav_header_sent = false;
+        generated.clear();
+        last_codes.clear();
     }
 
     int32_t set_input(const mtmd_helper_gen_audio_inp * inp) override {
@@ -227,131 +238,144 @@ public:
             return 1;
         }
 
-        const std::string lang   = tts_resolve_lang((inp->lang && inp->lang[0]) ? inp->lang : "english");
-        const llama_token c_lang = find_special_token(vocab, ("<|codec_language_" + lang + "|>").c_str());
-        if (c_lang == LLAMA_TOKEN_NULL) {
-            LOG_ERR("mtmd_helper_gen_audio: unknown language '%s'\n", lang.c_str());
-            return 1;
-        }
-
-        std::vector<float> speaker_embd;
-        if (inp->speaker_ref) {
-            mtmd_bitmap_set_transcript(inp->speaker_ref, inp->speaker_ref_text);
-            if (!encode_speaker(inp->speaker_ref, speaker_embd)) {
+        // upstream "auto" has no language tag, its codec prefix is nothink / think_bos / think_eos
+        const std::string lang   = tts_resolve_lang((inp->lang && inp->lang[0]) ? inp->lang : "auto");
+        llama_token       c_lang = LLAMA_TOKEN_NULL;
+        if (lang != "auto") {
+            c_lang = find_special_token(vocab, ("<|codec_language_" + lang + "|>").c_str());
+            if (c_lang == LLAMA_TOKEN_NULL) {
+                LOG_ERR("mtmd_helper_gen_audio: unknown language '%s'\n", lang.c_str());
                 return 1;
             }
         }
 
-        const int n_e = n_embd;
-
-        // cloning with the reference transcript continues the reference speech, see generate_icl_prompt() upstream
-        const bool   has_ref_text = inp->speaker_ref_text && inp->speaker_ref_text[0];
-        const size_t n_ref_frames = speaker_embd.empty() ? 0 : speaker_embd.size() / (size_t) n_e - 1;
-        const bool   icl          = has_ref_text && n_ref_frames > 0;
-        if (has_ref_text && !icl) {
+        const voice_entry * voice = nullptr;
+        if (inp->speaker_ref) {
+            voice = get_voice(inp->speaker_ref, inp->speaker_ref_text);
+            if (!voice) {
+                return 1;
+            }
+        }
+        const bool icl = voice && !voice->ref_codes.empty() && inp->speaker_ref_text && inp->speaker_ref_text[0];
+        if (voice && inp->speaker_ref_text && inp->speaker_ref_text[0] && !icl) {
             LOG_WRN("mtmd_helper_gen_audio: no reference codes (mmproj without reference encoder, or clip too long), cloning from the speaker embedding only\n");
         }
-        auto row = [&](llama_token t) {
-            return std::vector<float>(tok_embd.begin() + (size_t) t * n_e,
-                                       tok_embd.begin() + (size_t) (t + 1) * n_e);
-        };
-        auto sum_row = [&](llama_token a, llama_token b) {
-            std::vector<float> va = row(a), vb = row(b);
-            for (int i = 0; i < n_e; i++) va[(size_t) i] += vb[(size_t) i];
-            return va;
-        };
-        auto sum_vec = [&](llama_token a, const std::vector<float> & vb) {
-            std::vector<float> va = row(a);
-            for (int i = 0; i < n_e; i++) va[(size_t) i] += vb[(size_t) i];
-            return va;
-        };
+
+        const int n_e = n_embd;
 
         // upstream chat wrap, then slices: [0:3] role, [3:-5] utterance body
         const std::string full = "<|im_start|>assistant\n" + std::string(inp->prompt, inp->prompt_len) +
                                   "<|im_end|>\n<|im_start|>assistant\n";
-        auto tokenize = [&](const std::string & text) {
-            std::vector<llama_token> tokens(text.size() + 16);
-            const int n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), tokens.data(), (int32_t) tokens.size(),
-                                         false, true);
-            tokens.resize(n < 0 ? 0 : (size_t) n);
-            return tokens;
-        };
-
         std::vector<llama_token> ids = tokenize(full);
         const int n_ids = (int) ids.size();
-        if (n_ids < 8) {
-            LOG_ERR("mtmd_helper_gen_audio: tokenization failed\n");
+        if (n_ids < 9) {
+            LOG_ERR("mtmd_helper_gen_audio: tokenization failed or the text is empty\n");
             return 1;
         }
+        const std::vector<llama_token> role(ids.begin(), ids.begin() + 3);
+        const std::vector<llama_token> body(ids.begin() + 3, ids.end() - 5);
 
-        // the reference transcript goes before the text, with the same chat wrap minus the next turn: slices [3:-2]
-        std::vector<llama_token> ref_ids;
+        std::vector<float> prompt; // rows of n_e
+        auto push_rows = [&](const std::vector<float> & rows) { prompt.insert(prompt.end(), rows.begin(), rows.end()); };
+        auto add_into  = [&](std::vector<float> & dst, size_t row, const float * src) {
+            for (int i = 0; i < n_e; i++) dst[row * n_e + (size_t) i] += src[i];
+        };
+
+        // <|im_start|>assistant\n
+        push_rows(text_rows(role));
+
+        // codec prefix over tts_pad, then the speaker row, then codec_pad over tts_bos
+        std::vector<llama_token> prefix = c_lang == LLAMA_TOKEN_NULL
+            ? std::vector<llama_token>{ c_nothink, c_think_b, c_think_e }
+            : std::vector<llama_token>{ c_think, c_think_b, c_lang, c_think_e };
+        {
+            std::vector<float> rows = codec_rows(prefix);
+            for (size_t r = 0; r < prefix.size(); r++) add_into(rows, r, row_tts_pad.data());
+            push_rows(rows);
+        }
+        if (voice) {
+            std::vector<float> rows(voice->rows.begin(), voice->rows.begin() + n_e); // speaker embedding
+            add_into(rows, 0, row_tts_pad.data());
+            push_rows(rows);
+        }
+        {
+            std::vector<float> rows = codec_rows({ codec_pad });
+            add_into(rows, 0, row_tts_bos.data());
+            push_rows(rows);
+        }
+
+        trail.clear();
         if (icl) {
-            ref_ids = tokenize("<|im_start|>assistant\n" + std::string(inp->speaker_ref_text) + "<|im_end|>\n");
+            // reference transcript before the text, chat wrap minus the next turn: slices [3:-2]
+            std::vector<llama_token> ref_ids = tokenize("<|im_start|>assistant\n" + std::string(inp->speaker_ref_text) + "<|im_end|>\n");
             if (ref_ids.size() < 6) {
                 LOG_ERR("mtmd_helper_gen_audio: tokenization of the reference text failed\n");
                 return 1;
             }
             ref_ids = std::vector<llama_token>(ref_ids.begin() + 3, ref_ids.end() - 2);
-        }
 
-        std::vector<std::vector<float>> prompt;
-        for (int i = 0; i < 3; i++) prompt.push_back(row(ids[(size_t) i]));
-        prompt.push_back(sum_row(tts_pad, c_think));
-        prompt.push_back(sum_row(tts_pad, c_think_b));
-        prompt.push_back(sum_row(tts_pad, c_lang));
-        prompt.push_back(sum_row(tts_pad, c_think_e));
-        if (!speaker_embd.empty()) prompt.push_back(sum_vec(tts_pad, speaker_embd));
-        prompt.push_back(sum_row(tts_bos, codec_pad));
-        for (llama_token t : ref_ids) prompt.push_back(sum_row(t, codec_pad));
-        for (int i = 3; i < n_ids - 5; i++) prompt.push_back(sum_row(ids[(size_t) i], codec_pad));
-        prompt.push_back(sum_row(tts_eos, codec_pad));
-        prompt.push_back(sum_row(tts_pad, codec_bos));
-        // the reference frames, as if the talker had just spoken them
-        if (icl) {
-            for (size_t f = 0; f < n_ref_frames; f++) {
-                const float * frame = speaker_embd.data() + (f + 1) * (size_t) n_e;
-                prompt.push_back(sum_vec(tts_pad, std::vector<float>(frame, frame + n_e)));
+            // text: reference transcript + body + tts_eos; codec: codec_bos + the reference frames
+            std::vector<llama_token> t_ids = ref_ids;
+            t_ids.insert(t_ids.end(), body.begin(), body.end());
+            std::vector<float> t_rows = text_rows(t_ids);
+            t_rows.insert(t_rows.end(), row_tts_eos.begin(), row_tts_eos.end());
+            const size_t n_t = t_rows.size() / n_e;
+
+            const size_t n_ref = voice->rows.size() / n_e - 1;
+            std::vector<float> c_rows = codec_rows({ codec_bos });
+            c_rows.insert(c_rows.end(), voice->rows.begin() + n_e, voice->rows.end());
+            const size_t n_c = 1 + n_ref;
+
+            std::vector<float> block(n_c * n_e);
+            for (size_t r = 0; r < n_c; r++) {
+                const float * t = r < n_t ? t_rows.data() + r * n_e : row_tts_pad.data();
+                for (int i = 0; i < n_e; i++) block[r * n_e + i] = t[i] + c_rows[r * n_e + i];
             }
+            push_rows(block);
+            if (n_t > n_c) {
+                trail.assign(t_rows.begin() + n_c * n_e, t_rows.end());
+            }
+        } else {
+            // the first text token with codec_bos, the rest of the text and tts_eos ride on the frames
+            std::vector<float> rows = text_rows({ body[0] });
+            std::vector<float> c    = codec_rows({ codec_bos });
+            add_into(rows, 0, c.data());
+            push_rows(rows);
+            trail = text_rows(std::vector<llama_token>(body.begin() + 1, body.end()));
+            trail.insert(trail.end(), row_tts_eos.begin(), row_tts_eos.end());
         }
 
-        n_prompt = (int) prompt.size();
+        n_prompt = (int) (prompt.size() / n_e);
 
         // the talker uses the qwen3vl interleaved mrope, all sections are equal for a text/codec stream
         mrope = llama_model_rope_type(model) == LLAMA_ROPE_TYPE_MROPE ||
                 llama_model_rope_type(model) == LLAMA_ROPE_TYPE_IMROPE;
         const int n_pos_per_embd = mrope ? 4 : 1;
 
-        prompt_embd_buf.resize((size_t) n_prompt * (size_t) n_e);
-        for (int i = 0; i < n_prompt; i++) {
-            memcpy(prompt_embd_buf.data() + (size_t) i * n_e, prompt[(size_t) i].data(), (size_t) n_e * sizeof(float));
-        }
-
+        prompt_embd_buf = std::move(prompt);
         prompt_batch.reset(new decode_embd_batch(prompt_embd_buf.data(), n_prompt, n_pos_per_embd, n_e));
         if (mrope) prompt_batch->set_position_mrope_1d(0, seq_id);
         else       prompt_batch->set_position_normal  (0, seq_id);
         prompt_pos = 0;
-
         pos = 0;
+
+        // a new utterance on this sequence starts from an empty cache
+        llama_memory_seq_rm(llama_get_memory(lctx), seq_id, -1, -1);
+
         const mtmd_gen_inp def = mtmd_gen_inp_default(mctx);
         top_k = inp->top_k > 0 ? inp->top_k : def.top_k;
         top_p = inp->top_p > 0 ? inp->top_p : def.top_p;
+        temp  = inp->temp >= 0 ? inp->temp : def.temp;
+        rng.seed(inp->seed == UINT32_MAX ? std::random_device{}() : inp->seed);
         out_type = inp->out_type;
         stream = inp->stream;
         if (!init_gen_state(inp->seed)) {
             return 1;
         }
-        // the decoder continues from the reference codes of the encode above
-        if (icl) {
-            if (mtmd_gen_state_set_ref(mctx, gen_state.get()) != 0) {
-                return 1;
-            }
-            next_window_frames = window_frames - std::min(n_ref_frames, window_frames - 1);
+        // the decoder continues from the reference speech: start from the state primed with its codes
+        if (icl && mtmd_gen_state_copy(gen_state.get(), voice->primed.get()) != 0) {
+            return 1;
         }
-
-        // the prompt above holds the whole text stream up to tts_eos, so every generated
-        // frame adds tts_pad on top of the codes embedding
-        overlay = row(tts_pad);
 
         return 0;
     }
@@ -362,19 +386,31 @@ public:
             return 0;
         }
         const int32_t n_tokens_batch = std::min(n_batch, n_prompt - prompt_pos);
+        const bool    is_last_batch  = (prompt_pos + n_tokens_batch) == n_prompt;
 
-        const bool is_last_batch = (prompt_pos + n_tokens_batch) == n_prompt;
+        // a context with embeddings outputs every row of a batch (logits padded to the whole vocab),
+        // only the last prompt row is needed, so the rows before it run with embeddings off
+        const int32_t n_head = is_last_batch ? n_tokens_batch - 1 : n_tokens_batch;
+        if (n_head > 0) {
+            llama_set_embeddings(lctx, false);
+            const int32_t ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, prompt_batch->render(lctx, prompt_pos, n_head));
+            llama_set_embeddings(lctx, true);
+            if (ret != 0) {
+                LOG_ERR("mtmd_helper_gen_audio: prompt decode failed\n");
+                return -1;
+            }
+            pos        += n_head;
+            prompt_pos += n_head;
+        }
         if (is_last_batch) {
-            prompt_batch->logits[prompt_pos + n_tokens_batch - 1] = 1;
+            prompt_batch->logits[prompt_pos] = 1;
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, prompt_batch->render(lctx, prompt_pos, 1)) != 0) {
+                LOG_ERR("mtmd_helper_gen_audio: prompt decode failed\n");
+                return -1;
+            }
+            pos++;
+            prompt_pos++;
         }
-
-        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, prompt_batch->render(lctx, prompt_pos, n_tokens_batch)) != 0) {
-            LOG_ERR("mtmd_helper_gen_audio: prompt decode failed\n");
-            return -1;
-        }
-
-        pos        += n_tokens_batch;
-        prompt_pos += n_tokens_batch;
 
         if (prompt_pos >= n_prompt) {
             // prompt fully processed, its embedding buffer is no longer needed
@@ -385,40 +421,78 @@ public:
         return n_prompt - prompt_pos;
     }
 
+    // sampled: a codebook-0 token the caller sampled (a backbone vocab id), or LLAMA_TOKEN_NULL to sample it here
+    // h_state_in: the backbone hidden state of the last row, or null to read it from the context
     int32_t step_gen(llama_token sampled, const float * h_state_in, const float ** h_state_out, bool * out_stop) override {
+        last_codes.clear();
+        // the whole frame in one mtmd call when the backbone allows it, else one mtmd call and one backbone decode
+        if (fused_ok && sampled == LLAMA_TOKEN_NULL && top_p >= 1.0f) {
+            const int32_t ret = step_gen_fused(h_state_in, h_state_out, out_stop);
+            if (ret == 0 || n_frames > 0) {
+                return ret;
+            }
+            LOG_WRN("mtmd_helper_gen_audio: using one code predictor call and one backbone decode per frame\n");
+            fused_ok = false;
+        }
+        int32_t c0;
         if (sampled == LLAMA_TOKEN_NULL) {
-            LOG_ERR("mtmd_helper_gen_audio: qwen3tts requires a token sampled from the backbone\n");
-            return 1;
+            c0 = sample_code0();
+            if (c0 < 0) {
+                return 1;
+            }
+        } else if (sampled == codec_eos || llama_vocab_is_eog(vocab, sampled)) {
+            c0 = codec_eos - codec_0;
+        } else {
+            c0 = sampled - codec_0;
+            if (c0 < 0 || c0 >= n_codec) {
+                LOG_ERR("mtmd_helper_gen_audio: sampled token %d is not a codec token\n", sampled);
+                return 1;
+            }
         }
 
-        // backbone signals end-of-speech with a token, no frame for this step
-        if (sampled == codec_eos || llama_vocab_is_eog(vocab, sampled)) {
+        // the backbone signals end-of-speech with a token, no frame for this step
+        if (c0 == codec_eos - codec_0) {
             *out_stop    = true;
             *h_state_out = nullptr;
             return 0;
         }
+        generated.insert(c0);
+
+        if (!h_state_in) {
+            h_state_in = llama_get_embeddings_ith(lctx, -1);
+            if (!h_state_in) {
+                LOG_ERR("mtmd_helper_gen_audio: the context gives no embeddings\n");
+                return 1;
+            }
+        }
 
         mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
         inp.type  = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
-        inp.code0 = sampled - codec_0;
+        inp.code0 = c0;
         inp.embd  = const_cast<float *>(h_state_in);
         inp.top_k = top_k;
         inp.top_p = top_p;
+        inp.temp  = temp;
         mtmd_gen_out out{};
         if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: gen_code process failed\n");
             return 1;
         }
+        last_codes.assign(out.codes, out.codes + out.n_codes);
 
         codes_buf.insert(codes_buf.end(), out.codes, out.codes + out.n_codes);
-        if (out.n_codes > 0 && codes_buf.size() / out.n_codes >= next_window_frames) {
+        if (out.n_codes > 0 && codes_buf.size() / out.n_codes >= window_frames) {
             if (!flush_gen_wav()) {
                 return 1;
             }
         }
 
+        // next talker input: the sum of the 16 codebook embeddings plus this frame's text row
         std::vector<float> fb(out.embd, out.embd + n_embd);
-        for (int i = 0; i < n_embd; i++) fb[(size_t) i] += overlay[(size_t) i];
+        const float * text = (size_t) (n_frames + 1) * n_embd <= trail.size() ? trail.data() + (size_t) n_frames * n_embd
+                                                                               : row_tts_pad.data();
+        for (int i = 0; i < n_embd; i++) fb[(size_t) i] += text[i];
+        n_frames++;
 
         const int n_pos_per_embd = mrope ? 4 : 1;
         decode_embd_batch batch_embd(fb.data(), 1, n_pos_per_embd, n_embd);
@@ -437,6 +511,11 @@ public:
         *h_state_out = h_state_buf.data();
 
         return 0;
+    }
+
+    const int32_t * get_codes(size_t * n_codes) const override {
+        *n_codes = last_codes.size();
+        return last_codes.empty() ? nullptr : last_codes.data();
     }
 
     int32_t get_output(int32_t * out_sample_rate, const char ** out_data, size_t * out_data_len, int64_t * out_n_samples) override {
@@ -490,11 +569,43 @@ public:
         return 0;
     }
 
+    // decodes the buffered frames now; the decoder state carries over, so it can be called after any frame
     int32_t flush() override {
         return flush_gen_wav() ? 0 : 1;
     }
 
 private:
+    // a speaker reference, encoded once: speaker row + one talker row per reference frame,
+    // the reference codes, and a decoder state primed with them
+    struct voice_entry {
+        std::vector<float>   rows;
+        std::vector<int32_t> ref_codes;
+        mtmd::gen_state_ptr  primed;
+    };
+
+    std::vector<llama_token> tokenize(const std::string & text) const {
+        std::vector<llama_token> tokens(text.size() + 16);
+        const int n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), tokens.data(), (int32_t) tokens.size(),
+                                     false, true);
+        tokens.resize(n < 0 ? 0 : (size_t) n);
+        return tokens;
+    }
+
+    // text rows: token embedding (the text projection is folded into the table at conversion)
+    std::vector<float> text_rows(const std::vector<llama_token> & toks) const {
+        std::vector<float> out(toks.size() * (size_t) n_embd);
+        if (!toks.empty() &&
+            llama_model_get_tok_embd_rows(model, toks.data(), (uint32_t) toks.size(), out.data()) != out.size()) {
+            GGML_ABORT("token embedding rows lookup failed");
+        }
+        return out;
+    }
+
+    // codec rows: codebook-0 embedding, the codec ids live in the same table after the text vocab
+    std::vector<float> codec_rows(const std::vector<llama_token> & toks) const {
+        return text_rows(toks);
+    }
+
     bool ensure_cache() {
         if (specials_ok) {
             return true;
@@ -504,34 +615,208 @@ private:
         codec_eos = find_special_token(vocab, "<|codec_eos_token|>");
         codec_pad = find_special_token(vocab, "<|codec_pad|>");
         c_think   = find_special_token(vocab, "<|codec_think|>");
+        c_nothink = find_special_token(vocab, "<|codec_nothink|>");
         c_think_b = find_special_token(vocab, "<|codec_think_bos|>");
         c_think_e = find_special_token(vocab, "<|codec_think_eos|>");
         tts_pad   = find_special_token(vocab, "<tts_pad>");
         tts_bos   = find_special_token(vocab, "<tts_text_bos>");
         tts_eos   = find_special_token(vocab, "<tts_text_eod>");
         for (llama_token t : { codec_0, codec_bos, codec_eos, codec_pad,
-                               c_think, c_think_b, c_think_e,
+                               c_think, c_nothink, c_think_b, c_think_e,
                                tts_pad, tts_bos, tts_eos }) {
             if (t == LLAMA_TOKEN_NULL) {
                 LOG_ERR("mtmd_helper_gen_audio: missing a required special token in vocab\n");
                 return false;
             }
         }
-        const uint32_t n_tok_embd = llama_model_get_tok_embd(model, nullptr);
-        if (n_tok_embd == 0) {
-            LOG_ERR("mtmd_helper_gen_audio: model has no token embeddings\n");
+        // the codec ids fill the end of the vocab: codec_0 .. codec_0 + n_codec - 1
+        n_codec = llama_vocab_n_tokens(vocab) - codec_0;
+        if (n_codec <= 1024 || codec_eos - codec_0 >= n_codec) {
+            LOG_ERR("mtmd_helper_gen_audio: unexpected codec vocab layout\n");
             return false;
         }
-        tok_embd.resize(n_tok_embd);
-        if (llama_model_get_tok_embd(model, tok_embd.data()) != n_tok_embd) {
-            LOG_ERR("mtmd_helper_gen_audio: token embedding copy failed\n");
-            return false;
-        }
+        row_tts_pad = text_rows({ tts_pad });
+        row_tts_bos = text_rows({ tts_bos });
+        row_tts_eos = text_rows({ tts_eos });
         specials_ok = true;
         return true;
     }
 
-    // one GEN_WAV process() call over the buffered codes, state is carried across batches
+    // speaker references are encoded once and kept by id (or content) and transcript
+    const voice_entry * get_voice(mtmd_bitmap * bitmap, const char * transcript) {
+        std::string key = mtmd_bitmap_get_id(bitmap) ? mtmd_bitmap_get_id(bitmap) : "";
+        if (key.empty()) {
+            // FNV-1a over the content
+            uint64_t h = 1469598103934665603ull;
+            const unsigned char * d = mtmd_bitmap_get_data(bitmap);
+            for (size_t i = 0, n = mtmd_bitmap_get_n_bytes(bitmap); i < n; i++) {
+                h = (h ^ d[i]) * 1099511628211ull;
+            }
+            key = "#" + std::to_string(h) + "/" + std::to_string(mtmd_bitmap_get_nx(bitmap));
+        }
+        key += '\n';
+        key += transcript ? transcript : "";
+        auto it = voices.find(key);
+        if (it != voices.end()) {
+            return &it->second;
+        }
+
+        mtmd_bitmap_set_transcript(bitmap, transcript);
+        voice_entry v;
+        if (!encode_speaker(bitmap, v.rows)) {
+            return nullptr;
+        }
+        if (v.rows.size() < (size_t) n_embd || v.rows.size() % (size_t) n_embd != 0) {
+            LOG_ERR("mtmd_helper_gen_audio: unexpected speaker encoding size\n");
+            return nullptr;
+        }
+        const size_t n_ref = v.rows.size() / (size_t) n_embd - 1;
+        if (n_ref > 0) {
+            // prime a decoder state with the reference codes, so each utterance continues the reference speech
+            mtmd_gen_state_params params = mtmd_gen_state_params_default();
+            params.seed = 0;
+            v.primed.reset(mtmd_gen_state_init(mctx, params));
+            if (!v.primed || mtmd_gen_state_set_ref(mctx, v.primed.get()) != 0) {
+                LOG_ERR("mtmd_helper_gen_audio: no reference codes for the speaker\n");
+                return nullptr;
+            }
+            size_t n_ref_codes = 0;
+            const int32_t * ref = mtmd_gen_state_get_ref_codes(v.primed.get(), &n_ref_codes);
+            v.ref_codes.assign(ref, ref + n_ref_codes);
+            const size_t n_cb = v.ref_codes.size() / n_ref;
+            if (n_cb * n_ref != v.ref_codes.size()) {
+                LOG_ERR("mtmd_helper_gen_audio: %zu reference codes for %zu frames\n", v.ref_codes.size(), n_ref);
+                return nullptr;
+            }
+            for (size_t f = 0; f < n_ref; f += window_frames) {
+                const size_t n = std::min(window_frames, n_ref - f);
+                mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+                inp.type    = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+                inp.codes   = v.ref_codes.data() + f * n_cb;
+                inp.n_codes = n * n_cb;
+                mtmd_gen_out out{};
+                if (mtmd_gen_audio_process(mctx, v.primed.get(), &inp, &out) != 0) {
+                    LOG_ERR("mtmd_helper_gen_audio: priming the decoder failed\n");
+                    return nullptr;
+                }
+            }
+        }
+        if (voices.size() >= max_voices) {
+            voices.clear();
+        }
+        return &voices.emplace(key, std::move(v)).first->second;
+    }
+
+    // codebook 0 from the backbone logits, as the upstream generate(): repetition penalty on the
+    // codes so far, control codes suppressed except EOS, no EOS before min_frames, then temperature,
+    // top-k and top-p; temp == 0 takes the argmax
+    int32_t sample_code0() {
+        const float * logits = llama_get_logits_ith(lctx, -1);
+        if (!logits) {
+            LOG_ERR("mtmd_helper_gen_audio: the context gives no logits\n");
+            return -1;
+        }
+        const int32_t eos = codec_eos - codec_0;
+        cand.resize(n_codec);
+        for (int32_t i = 0; i < n_codec; i++) {
+            float l = logits[codec_0 + i];
+            if (generated.count(i)) {
+                l = l < 0.0f ? l * penalty_repeat : l / penalty_repeat;
+            }
+            const bool suppressed = (i >= n_codec - 1024 && i != eos) || (i == eos && n_frames < min_frames);
+            cand[i] = { suppressed ? -INFINITY : l, i };
+        }
+        if (temp <= 0.0f) {
+            const auto best = std::max_element(cand.begin(), cand.end(),
+                [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) { return a.first < b.first; });
+            return best->second;
+        }
+        const int32_t k = top_k > 0 ? std::min<int32_t>(top_k, n_codec) : n_codec;
+        std::partial_sort(cand.begin(), cand.begin() + k, cand.end(),
+            [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) { return a.first > b.first; });
+        cand.resize(k);
+        const float m = cand[0].first / temp;
+        std::vector<float> p(k);
+        float sum = 0.0f;
+        for (int32_t i = 0; i < k; i++) {
+            p[i] = std::exp(cand[i].first / temp - m);
+            sum += p[i];
+        }
+        int32_t n_keep = k;
+        if (top_p < 1.0f) {
+            float acc = 0.0f;
+            for (int32_t i = 0; i < k; i++) {
+                acc += p[i] / sum;
+                if (acc >= top_p) {
+                    n_keep = i + 1;
+                    break;
+                }
+            }
+        }
+        std::discrete_distribution<int32_t> dist(p.begin(), p.begin() + n_keep);
+        return cand[dist(rng)].second;
+    }
+
+    // one frame in one GGML_OP_QWEN3TTS_FRAME call (mtmd_gen_inp::backbone): codebook 0 with the same logits processors
+    // as sample_code0(), the code predictor, and the next talker step, which writes its KV row; the talker is not decoded
+    int32_t step_gen_fused(const float * h_state_in, const float ** h_state_out, bool * out_stop) {
+        const float * text = (size_t) (n_frames + 1) * n_embd <= trail.size() ? trail.data() + (size_t) n_frames * n_embd
+                                                                               : row_tts_pad.data();
+        mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+        inp.type           = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
+        inp.backbone       = lctx;
+        inp.embd_add       = text;
+        inp.top_k          = top_k;
+        inp.top_p          = top_p;
+        inp.temp           = temp;
+        inp.penalty_repeat = penalty_repeat;
+        inp.eos            = codec_eos - codec_0;
+        inp.min_frames     = min_frames;
+        if (n_frames == 0) {
+            // the last prompt row starts the utterance on the device
+            const float * logits = llama_get_logits_ith(lctx, -1);
+            if (!h_state_in) {
+                h_state_in = llama_get_embeddings_ith(lctx, -1);
+            }
+            if (!logits || !h_state_in) {
+                LOG_ERR("mtmd_helper_gen_audio: the context gives no logits or embeddings\n");
+                return 1;
+            }
+            inp.logits          = logits + codec_0;
+            inp.n_logits        = (size_t) n_codec;
+            inp.embd            = const_cast<float *>(h_state_in);
+            inp.backbone_n_past = pos;
+        }
+        mtmd_gen_out out{};
+        if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+            return 1;
+        }
+        if (out.is_eos) {
+            *out_stop    = true;
+            *h_state_out = nullptr;
+            return 0;
+        }
+        last_codes.assign(out.codes, out.codes + out.n_codes);
+        codes_buf.insert(codes_buf.end(), out.codes, out.codes + out.n_codes);
+        if (out.n_codes > 0 && codes_buf.size() / out.n_codes >= window_frames) {
+            if (!flush_gen_wav()) {
+                return 1;
+            }
+        }
+        n_frames++;
+        pos++;
+        h_state_buf.assign(out.embd, out.embd + n_embd);
+        *h_state_out = h_state_buf.data();
+        return 0;
+    }
+
+    // MTMD_QWEN3TTS_FUSED=0 turns the fused frame off
+    static bool fused_enabled() {
+        const char * env = std::getenv("MTMD_QWEN3TTS_FUSED");
+        return env == nullptr || std::atoi(env) != 0;
+    }
+
+    // one GEN_WAV process() call over the buffered codes, the state carries over to the next call
     bool flush_gen_wav() {
         if (codes_buf.empty()) {
             return true;
@@ -547,7 +832,6 @@ private:
         }
         audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
         codes_buf.clear();
-        next_window_frames = window_frames;
         return true;
     }
 
@@ -558,20 +842,30 @@ private:
     llama_token codec_eos  = LLAMA_TOKEN_NULL;
     llama_token codec_pad  = LLAMA_TOKEN_NULL;
     llama_token c_think    = LLAMA_TOKEN_NULL;
+    llama_token c_nothink  = LLAMA_TOKEN_NULL;
     llama_token c_think_b  = LLAMA_TOKEN_NULL;
     llama_token c_think_e  = LLAMA_TOKEN_NULL;
     llama_token tts_pad    = LLAMA_TOKEN_NULL;
     llama_token tts_bos    = LLAMA_TOKEN_NULL;
     llama_token tts_eos    = LLAMA_TOKEN_NULL;
-    std::vector<float> tok_embd; // whole token embedding matrix, n_vocab * n_embd
+    int32_t     n_codec    = 0;
+    std::vector<float> row_tts_pad, row_tts_bos, row_tts_eos;
 
-    // must match hparams.wav_tfm_swa hardcoded in mtmd-model.cpp
+    // upstream generate() defaults
+    static constexpr float   penalty_repeat = 1.05f;
+    static constexpr int32_t min_frames     = 2;
+
+    // largest GEN_WAV batch, the graph is reserved for one attention window (hparams.wav_tfm_swa)
     size_t window_frames = 72;
+
+    std::unordered_map<std::string, voice_entry> voices;
+    static constexpr size_t max_voices = 16;
 
     // per-generation state, cleared by reset()
     llama_seq_id seq_id = 0;
     bool mrope = false;
     int pos = 0;
+    int n_frames = 0; // frames generated so far
     // prompt decode state, consumed batch-by-batch by step_prompt()
     std::vector<float> prompt_embd_buf;
     std::unique_ptr<decode_embd_batch> prompt_batch;
@@ -579,11 +873,16 @@ private:
     int prompt_pos = 0;
     int32_t  top_k = 50;
     float    top_p = 1.0f;
+    float    temp  = 0.9f;
+    std::mt19937 rng;
+    bool fused_ok = fused_enabled(); // off for good once the fused frame cannot run with this context
+    std::set<int32_t> generated; // codebook-0 codes so far, for the repetition penalty
+    std::vector<std::pair<float, int32_t>> cand;
     std::vector<int32_t> codes_buf;
-    size_t next_window_frames = window_frames; // the first window leaves room for the reference codes
+    std::vector<int32_t> last_codes;
     std::vector<float>   audio_pcm;
-    std::vector<float> overlay;
-    std::vector<float> h_state_buf;
+    std::vector<float>   trail; // text rows that ride on the first frames, then tts_pad
+    std::vector<float>   h_state_buf;
     mtmd_helper_gen_audio_outtype out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
     std::vector<char> out_buf;
     bool   stream          = false;
@@ -5768,6 +6067,14 @@ int32_t mtmd_helper_gen_audio_get_output(mtmd_helper_gen_audio * ctx, int32_t * 
         return 1;
     }
     return ctx->pipeline->get_output(out_sample_rate, out_data, out_data_len, out_n_samples);
+}
+
+const int32_t * mtmd_helper_gen_audio_get_codes(const mtmd_helper_gen_audio * ctx, size_t * n_codes) {
+    if (!ctx->pipeline) {
+        *n_codes = 0;
+        return nullptr;
+    }
+    return ctx->pipeline->get_codes(n_codes);
 }
 
 int32_t mtmd_helper_gen_audio_flush(mtmd_helper_gen_audio * ctx) {

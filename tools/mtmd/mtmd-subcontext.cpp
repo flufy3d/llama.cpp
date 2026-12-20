@@ -2062,11 +2062,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
                     GGML_ASSERT(params->codes != nullptr);
 
-                    // frame-major input to group-major, rear-padded with code 0 up to one window
+                    // frame-major input to group-major, the graph is built for exactly these frames
                     const int64_t n_codes  = model.gen_code_head_w->ne[2] + 1;
-                    const int64_t n_frames_w = hparams.wav_tfm_swa;
-                    const int64_t n_frames   = (int64_t) params->codes->size() / n_codes;
-                    GGML_ASSERT(n_frames > 0 && n_frames <= n_frames_w);
+                    const int64_t n_frames = (int64_t) params->codes->size() / n_codes;
+                    GGML_ASSERT(n_frames > 0 && (int64_t) params->codes->size() == n_frames * n_codes);
 
                     // codes are used as ggml_get_rows indices, so check them against the codebook vocab
                     const int64_t vocab_first = model.c2w.quant_first_cb_w->ne[1];
@@ -2083,10 +2082,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                         }
                     }
 
-                    std::vector<int32_t> codes(n_frames_w * n_codes, 0);
+                    std::vector<int32_t> codes(n_frames * n_codes, 0);
                     for (int64_t f = 0; f < n_frames; f++) {
                         for (int64_t g = 0; g < n_codes; g++) {
-                            codes[g * n_frames_w + f] = (*params->codes)[f * n_codes + g];
+                            codes[g * n_frames + f] = (*params->codes)[f * n_codes + g];
                         }
                     }
                     set_input_i32("inp_codes", codes);
@@ -2102,11 +2101,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     set_input_i32("inp_code0", code0);
 
                     // one uniform(0,1) draw per codebook, used by do_sampling()
+                    // a greedy graph (temp <= 0) has no draw inputs, the stream advances the same
                     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
                     const int64_t n_acoustic = model.gen_code_head_w->ne[2];
                     for (int64_t g = 0; g < n_acoustic; g++) {
                         std::vector<float> r = { dist(params->gen_state->rng) };
-                        set_input_f32(("inp_rand_" + std::to_string(g)).c_str(), r);
+                        const std::string name = "inp_rand_" + std::to_string(g);
+                        if (ggml_graph_get_tensor(gf, name.c_str())) {
+                            set_input_f32(name.c_str(), r);
+                        }
                     }
                 }
             } break;
@@ -2947,9 +2950,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             mtmd_graph_soprano::decode_spectrum(model, spectrum, out_audio);
         }
 
-        // drop the tail audio that comes from the code-0 rear padding, drama3, fish_s2, yue2 and minimax_music3 have no padding
+        // drop the tail audio that comes from the code-0 rear padding, drama3, fish_s2, yue2, minimax_music3 and qwen3tts have no padding
         if (model.proj_type != PROJECTOR_TYPE_DRAMA3_GEN && model.proj_type != PROJECTOR_TYPE_FISH_S2_GEN && model.proj_type != PROJECTOR_TYPE_YUE2_GEN &&
-                model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
+                model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN && model.proj_type != PROJECTOR_TYPE_QWEN3TTS_GEN) {
             const int64_t n_codes    = params->codes ? model.gen_code_head_w->ne[2] + 1 : 0;
             const int64_t n_frames_w = hparams.wav_tfm_swa;
             const int64_t n_frames   = params->codes ? (int64_t) params->codes->size() / n_codes : n_frames_w;

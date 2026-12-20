@@ -509,6 +509,13 @@ MTMD_API int32_t mtmd_gen_audio_g2p(const mtmd_context * ctx, const char * word,
 // returns nullptr if there is no such voice, the caller must free it
 MTMD_API mtmd_bitmap * mtmd_gen_audio_get_voice(const mtmd_context * ctx, const char * name);
 
+// a voice bitmap from a stored speaker reference, to pass as speaker reference: the speaker embedding
+// (n_spk values) and the reference codes (n_codes, frame-major, all codebooks of each frame in turn)
+// for gen stacks that take reference codes (qwen3tts); nullptr otherwise. the caller must free it
+MTMD_API mtmd_bitmap * mtmd_gen_audio_voice_from_codes(const mtmd_context * ctx, const char * name,
+                                                       const float * spk, size_t n_spk,
+                                                       const int32_t * codes, size_t n_codes);
+
 
 enum mtmd_gen_process_type {
     MTMD_GEN_PROCESS_TYPE_GEN_CODE, // h_state to semantic (codes, mel-spectrogram, etc.)
@@ -559,6 +566,23 @@ struct mtmd_gen_inp {
     // minimax_music3 GEN_CODE: feats holds the backbone hidden rows, cond then uncond with guidance
     // classifier-free guidance scale, <= 0 = model default (minimax_music3 residual codes: 1.5, voxcpm2 GEN_CODE: 2.0)
     float cfg_scale;
+
+    // qwen3tts GEN_CODE with a backbone: one call runs the whole frame on the device (GGML_OP_QWEN3TTS_FRAME):
+    //   codebook 0 is sampled from the backbone codec logits (penalty_repeat on the codebook-0 codes so far, the
+    //   codes past the codebook size suppressed except eos, no eos before min_frames), then the code predictor, then
+    //   the next backbone step, which writes its row of the backbone KV cache; code0 is not read and top_p must be 1
+    // the backbone context must keep its weights and an F16, non-transposed KV cache (flash attention) on the mmproj
+    //   device, with the prompt of one sequence in cells 0 .. backbone_n_past - 1
+    // the first call of an utterance passes logits: the n_logits codec logits and embd (the hidden state after the output
+    //   norm) of the last prompt row, and backbone_n_past, the prompt length; later calls continue from the device state
+    // embd_add: the text row added to the next backbone input (n_text_embd elements)
+    // out: codes and embd (the new hidden state) of the frame, or is_eos with no frame (eos, or the backbone KV cache is full)
+    struct llama_context * backbone;
+    const float * logits;
+    size_t        n_logits;
+    const float * embd_add;
+    int32_t       eos;        // id of the eos code among the codec logits, < 0 for none
+    int32_t       min_frames; // frames generated before eos may be sampled
 };
 
 struct mtmd_gen_out {
@@ -590,6 +614,11 @@ MTMD_API void             mtmd_gen_state_free(mtmd_gen_state * state);
 
 // clear the decoder state (cold start), keep the RNG stream
 MTMD_API void             mtmd_gen_state_reset(mtmd_gen_state * state);
+
+// copy the decoder state and the reference data of src into dst, the RNG stream of dst is kept
+// e.g. a state primed once with a voice's reference codes, copied at the start of each utterance
+// returns non-zero if the model keeps decoder state outside the state slots (only qwen3tts for now)
+MTMD_API int32_t          mtmd_gen_state_copy(mtmd_gen_state * dst, const mtmd_gen_state * src);
 
 // copy the gen-side reference data of the last mtmd_encode_chunk() call into the state (speaker clip or predefined voice)
 // returns non-zero if the last encode produced no such data

@@ -1134,7 +1134,12 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const auto  gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
                 const int   top_k = params ? params->top_k : 50;
                 const float top_p = params ? params->top_p : 1.0f;
-                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p);
+                const float temp  = params ? params->temp  : 0.9f;
+                // GEN_WAV decodes exactly the frames it is given; other calls (and the reserve pass) use one window
+                const int64_t n_codes  = ctx->model.gen_code_head_w->ne[2] + 1;
+                const int     n_frames = params && params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV && params->codes
+                                       ? (int) (params->codes->size() / n_codes) : ctx->model.hparams.wav_tfm_swa;
+                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, temp, n_frames);
             } break;
         case PROJECTOR_TYPE_SOPRANO:
             {

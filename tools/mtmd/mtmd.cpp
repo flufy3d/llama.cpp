@@ -30,6 +30,7 @@
 #include <climits>
 #include <map>
 #include <mutex>
+#include <random>
 #include <type_traits>
 #include <vector>
 
@@ -816,6 +817,38 @@ static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_
     return model;
 }
 
+// qwen3tts: the fused frame (GGML_OP_QWEN3TTS_FRAME) bound to one backbone context, see mtmd_gen_code_qwen3tts_fused()
+struct mtmd_qwen3tts_fused {
+    // what the binding was made for, a change rebuilds it
+    const llama_context *      lctx = nullptr;
+    std::vector<ggml_tensor *> kv;   // the backbone KV cache tensors
+    int32_t top_k      = 0;
+    float   temp       = 0.0f;
+    float   penalty    = 1.0f;
+    int32_t min_frames = 0;
+    int32_t eos        = -1;
+
+    int32_t n_embd    = 0;
+    int32_t n_cb      = 0;
+    int32_t n_vocab_t = 0;
+    int32_t kv_size   = 0;
+
+    ggml_context_ptr        ctx;       // plan, u, embd_add, the arenas and the frame node
+    ggml_backend_buffer_ptr buf_state; // the STATE region of the plan
+    ggml_backend_buffer_ptr buf_io;    // plan, u, embd_add and the result
+    ggml_cgraph * gf       = nullptr;
+    ggml_tensor * u        = nullptr;
+    ggml_tensor * embd_add = nullptr;
+    ggml_tensor * state    = nullptr; // the arena over buf_state
+    ggml_tensor * res      = nullptr;
+
+    // the utterance in progress
+    const mtmd_gen_state * owner = nullptr;
+    int32_t k = 0; // its next frame
+
+    std::vector<float> host;
+};
+
 struct mtmd_context {
     // must outlive the subcontexts below
     mtmd_models models;
@@ -830,6 +863,9 @@ struct mtmd_context {
 
     // generation context
     std::unique_ptr<mtmd_subcontext> ctx_gen_a; // audio
+
+    // qwen3tts: the fused frame bound to the backbone context, see mtmd_gen_code_qwen3tts_fused()
+    std::unique_ptr<mtmd_qwen3tts_fused> qwen3tts_fused;
 
     // yue2: the NAR layers, run on a llama_context of their own, see mtmd_gen_flow_yue2()
     llama_model_ptr       yue2_nar;
@@ -3346,6 +3382,73 @@ mtmd_bitmap * mtmd_gen_audio_get_voice(const mtmd_context * ctx, const char * na
     return mtmd_bitmap::init_voice(it->first, it->second, ctx->ctx_gen_a->model.n_mmproj_embd());
 }
 
+mtmd_bitmap * mtmd_gen_audio_voice_from_codes(const mtmd_context * ctx, const char * name,
+                                              const float * spk, size_t n_spk,
+                                              const int32_t * codes, size_t n_codes) {
+    if (!ctx->ctx_gen_a || !name || !spk || !codes) {
+        return nullptr;
+    }
+    const auto & model = ctx->ctx_gen_a->model;
+    if (model.proj_type != PROJECTOR_TYPE_QWEN3TTS_GEN) {
+        LOG_ERR("%s: the model takes no reference codes\n", __func__);
+        return nullptr;
+    }
+    const ggml_tensor * e0  = model.gen_code_out_embd_w; // [n_embd, n_vocab_talker]
+    const ggml_tensor * ecp = model.gen_code_embd_w;     // [n_embd, n_vocab, n_codebooks - 1]
+    const int64_t n_embd = e0->ne[0];
+    const int64_t n_cb   = ecp->ne[2] + 1;
+    if ((int64_t) n_spk != n_embd || n_embd != (int64_t) model.n_mmproj_embd() || n_codes == 0 || n_codes % n_cb != 0) {
+        LOG_ERR("%s: expected %lld speaker values and a multiple of %lld codes, got %zu and %zu\n",
+                __func__, (long long) n_embd, (long long) n_cb, n_spk, n_codes);
+        return nullptr;
+    }
+    const size_t n_frames = n_codes / n_cb;
+
+    // row 0 is the speaker embedding, then one talker row per reference frame: codebook 0 from the
+    // talker table plus the code predictor's tables, summed in codebook order like the reference graph
+    mtmd_gen_voice voice;
+    voice.rows.assign(spk, spk + n_embd);
+    voice.rows.resize((1 + n_frames) * n_embd, 0.0f);
+
+    std::vector<uint8_t> raw(ggml_row_size(GGML_TYPE_F32, n_embd));
+    std::vector<float>   row(n_embd);
+    auto add_row = [&](const ggml_tensor * t, int64_t slice, int32_t id, float * dst) {
+        if (id < 0 || id >= t->ne[1]) {
+            return false;
+        }
+        const size_t nbytes = ggml_row_size(t->type, n_embd);
+        raw.resize(nbytes);
+        ggml_backend_tensor_get(t, raw.data(), (size_t) slice * t->nb[2] + (size_t) id * t->nb[1], nbytes);
+        if (t->type == GGML_TYPE_F32) {
+            memcpy(row.data(), raw.data(), nbytes);
+        } else {
+            const auto * traits = ggml_get_type_traits(t->type);
+            if (!traits->to_float) {
+                return false;
+            }
+            traits->to_float(raw.data(), row.data(), n_embd);
+        }
+        for (int64_t i = 0; i < n_embd; i++) {
+            dst[i] += row[i];
+        }
+        return true;
+    };
+    for (size_t f = 0; f < n_frames; f++) {
+        float *         dst = voice.rows.data() + (1 + f) * n_embd;
+        const int32_t * c   = codes + f * n_cb;
+        bool ok = add_row(e0, 0, c[0], dst);
+        for (int64_t g = 1; ok && g < n_cb; g++) {
+            ok = add_row(ecp, g - 1, c[g], dst);
+        }
+        if (!ok) {
+            LOG_ERR("%s: invalid code in reference frame %zu\n", __func__, f);
+            return nullptr;
+        }
+    }
+    voice.ref.tokens.assign(codes, codes + n_codes);
+    return mtmd_bitmap::init_voice(name, voice, model.n_mmproj_embd());
+}
+
 mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
     mtmd_gen_inp inp{};
     inp.type  = MTMD_GEN_PROCESS_TYPE_GEN_CODE;
@@ -3360,6 +3463,9 @@ mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx) {
             inp.top_k = 50;
             inp.top_p = 1.0f;
             inp.temp  = 0.9f; // TODO: handle this on graph
+            inp.penalty_repeat = 1.05f;
+            inp.eos            = -1;
+            inp.min_frames     = 2;
             break;
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             // https://github.com/kyutai-labs/pocket-tts/blob/main/pocket_tts/default_parameters.py
@@ -3430,7 +3536,7 @@ struct mtmd_gen_state {
     std::vector<float>   out_audio; // decoded PCM samples for the current frame (GEN_WAV)
 
     // voice reference for GEN_WAV, from a speaker clip or a predefined voice (chatterbox)
-    // qwen3tts: the reference codes, decoded with the first GEN_WAV call so the speech continues from them
+    // qwen3tts: the reference codes, the caller primes the decoder with them (see mtmd_gen_state_copy())
     mtmd_gen_ref ref;
     bool ref_decoded = false;
 
@@ -3516,6 +3622,27 @@ void mtmd_gen_state_reset(mtmd_gen_state * state) {
     }
     state->flow_prev_latent.clear();
     state->flow_prev_cond.clear();
+}
+
+int32_t mtmd_gen_state_copy(mtmd_gen_state * dst, const mtmd_gen_state * src) {
+    if (!dst || !src || dst->sctx != src->sctx) {
+        LOG_ERR("%s: the states must come from the same context\n", __func__);
+        return 1;
+    }
+    // only models whose whole decoder state lives in the state slots
+    if (src->sctx->model.proj_type != PROJECTOR_TYPE_QWEN3TTS_GEN) {
+        LOG_ERR("%s: not supported for this model\n", __func__);
+        return 1;
+    }
+    const auto & s = src->gen_state->slots;
+    const auto & d = dst->gen_state->slots;
+    GGML_ASSERT(s.size() == d.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        ggml_backend_tensor_copy(s[i], d[i]);
+    }
+    dst->ref         = src->ref;
+    dst->ref_decoded = src->ref_decoded;
+    return 0;
 }
 
 // zonos3 GEN_WAV: n_codes == 0 flushes and resets the state
@@ -4290,6 +4417,423 @@ const int32_t * mtmd_gen_state_get_ref_codes(const mtmd_gen_state * state, size_
     return state && !state->ref.tokens.empty() ? state->ref.tokens.data() : nullptr;
 }
 
+// qwen3tts GEN_CODE with a backbone (mtmd_gen_inp::backbone): the whole frame in one GGML_OP_QWEN3TTS_FRAME call
+//
+// the node reads the talker weights and KV cache of the backbone context and the code predictor of the mmproj in place:
+// their backend buffers are aliased whole as the op's arenas, and the plan gives each tensor's place in them
+// the backbone does not decode the frames, the op writes their KV rows itself; the prompt is decoded by the caller
+
+// binds the fused frame to the backbone context, kv: llama_memory_get_tensors() of its memory
+static std::unique_ptr<mtmd_qwen3tts_fused> mtmd_qwen3tts_fused_bind(mtmd_context * ctx, const mtmd_gen_inp * inp,
+                                                                      const std::vector<ggml_tensor *> & kv) {
+    const mtmd_subcontext * sctx    = ctx->ctx_gen_a.get();
+    const mtmd_model &      cp      = sctx->model;
+    ggml_backend_t          backend = sctx->backends.backend;
+    ggml_backend_dev_t      dev     = ggml_backend_get_device(backend);
+    llama_context *         lctx    = inp->backbone;
+    const llama_model *     lm      = llama_get_model(lctx);
+
+    auto fail = [](const char * why) {
+        LOG_WRN("%s: fused frame not available: %s\n", "mtmd_gen_audio_process", why);
+        return std::unique_ptr<mtmd_qwen3tts_fused>();
+    };
+
+    // the op runs single-threaded on the CPU backend, slower than the per-step graphs there
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return fail("the mmproj runs on the CPU");
+    }
+    // the op writes KV rows P0+k by index and ignores llama's cell metadata: one sequence only
+    if (llama_n_seq_max(lctx) != 1) {
+        return fail("the backbone context holds more than one sequence");
+    }
+
+    // talker: a qwen3 decoder with a codec head
+    // MROPE/IMROPE rotate like NEOX when the positions of a row are all equal, as the pipeline sets them
+    auto lt = [&](const std::string & name) { return llama_model_get_tensor(lm, name.c_str()); };
+    const ggml_tensor * out_w = lt("output.weight");
+    const ggml_tensor * q0    = lt("blk.0.attn_q.weight");
+    const ggml_tensor * gate0 = lt("blk.0.ffn_gate.weight");
+    if (!out_w || !q0 || !gate0 || lt("blk.0.attn_q.bias") || lt("blk.0.attn_output.bias")) {
+        return fail("the backbone is not a qwen3 decoder with an output head");
+    }
+    const llama_rope_type rope = llama_model_rope_type(lm);
+    if ((rope != LLAMA_ROPE_TYPE_NEOX && rope != LLAMA_ROPE_TYPE_MROPE && rope != LLAMA_ROPE_TYPE_IMROPE) ||
+        llama_model_rope_freq_scale_train(lm) != 1.0f) {
+        return fail("the backbone rope is not plain neox");
+    }
+    const int n_layer_t = llama_model_n_layer(lm);
+    const int n_embd    = llama_model_n_embd(lm);
+    const int n_head    = llama_model_n_head(lm);
+    const int n_head_kv = llama_model_n_head_kv(lm);
+    const int hd        = n_head > 0 ? (int) (q0->ne[1] / n_head) : 0;
+    const int n_ff_t    = (int) gate0->ne[1];
+    const int n_vocab_t = (int) out_w->ne[1];
+
+    // a float value of the backbone architecture's metadata, e.g. "rope.freq_base"
+    auto meta_f32 = [&](const char * suffix, float & v) {
+        char arch[64];
+        char key[160];
+        char val[64];
+        if (llama_model_meta_val_str(lm, "general.architecture", arch, sizeof(arch)) < 0) {
+            return false;
+        }
+        snprintf(key, sizeof(key), "%s.%s", arch, suffix);
+        if (llama_model_meta_val_str(lm, key, val, sizeof(val)) < 0) {
+            return false;
+        }
+        v = strtof(val, nullptr);
+        return true;
+    };
+    float eps_t   = 0.0f;
+    float theta_t = 0.0f;
+    if (!meta_f32("attention.layer_norm_rms_epsilon", eps_t) || !meta_f32("rope.freq_base", theta_t) || theta_t <= 0.0f) {
+        return fail("the backbone has no rms eps or rope base");
+    }
+
+    // code predictor
+    if (cp.layers.empty() || !cp.gen_code_head_w || !cp.gen_code_embd_w || !cp.gen_code_out_embd_w || !cp.gen_code_norm_w) {
+        return fail("the mmproj has no code predictor");
+    }
+    for (const auto & l : cp.layers) {
+        if (!l.q_w || !l.k_w || !l.v_w || !l.o_w || !l.q_norm || !l.k_norm || !l.ff_gate_w || !l.ff_up_w || !l.ff_down_w ||
+            l.q_b || l.k_b || l.v_b || l.o_b || l.qkv_w) {
+            return fail("unsupported code predictor layer");
+        }
+    }
+    const int   n_layer_cp   = (int) cp.layers.size();
+    const int   n_head_cp    = cp.hparams.n_head;
+    const int   n_head_kv_cp = cp.hparams.n_head_kv;
+    const int   hd_cp        = n_head_cp > 0 ? (int) (cp.layers[0].q_w->ne[1] / n_head_cp) : 0;
+    const int   n_ff_cp      = (int) cp.layers[0].ff_gate_w->ne[1];
+    const int   n_vocab_cp   = (int) cp.gen_code_head_w->ne[1];
+    const int   n_cb         = (int) cp.gen_code_head_w->ne[2] + 1;
+    const float eps          = cp.hparams.eps;
+    const float theta_cp     = cp.hparams.rope_theta;
+    if (cp.gen_code_out_embd_w->ne[0] != n_embd || cp.gen_code_out_embd_w->ne[1] != n_vocab_t || cp.layers[0].q_w->ne[0] != n_embd) {
+        return fail("the code predictor does not match the backbone");
+    }
+    if (n_cb < 2 || n_cb > GGML_QWEN3TTS_MAX_CB || n_vocab_cp >= n_vocab_t || theta_cp <= 0.0f) {
+        return fail("unsupported code predictor");
+    }
+    // the header has one eps, the metadata string of the backbone's is rounded
+    if (std::fabs(eps_t - eps) > 1e-3f * eps) {
+        return fail("the backbone and the code predictor use different rms eps");
+    }
+
+    // KV cache: F16, one token per row (no transposed V: flash attention), one stream, cell i holds position i
+    if (llama_memory_v_trans(llama_get_memory(lctx)) != 0) {
+        return fail("the backbone KV cache stores V transposed or is not a plain KV cache: enable flash attention");
+    }
+    std::vector<ggml_tensor *> kk(n_layer_t, nullptr);
+    std::vector<ggml_tensor *> vv(n_layer_t, nullptr);
+    for (ggml_tensor * t : kv) {
+        char c  = 0;
+        int  il = -1;
+        if (sscanf(t->name, "cache_%c_l%d", &c, &il) == 2 && il >= 0 && il < n_layer_t && (c == 'k' || c == 'v')) {
+            (c == 'k' ? kk : vv)[il] = t;
+        }
+    }
+    const int64_t kv_size = kk[0] ? kk[0]->ne[1] : 0;
+    for (int il = 0; il < n_layer_t; il++) {
+        for (const ggml_tensor * t : { kk[il], vv[il] }) {
+            if (!t || t->type != GGML_TYPE_F16 || t->ne[0] != (int64_t) n_head_kv * hd || t->ne[1] != kv_size || t->ne[2] != 1 ||
+                t->nb[0] != sizeof(ggml_fp16_t)) {
+                return fail("the backbone KV cache is not F16 [n_head_kv*head_dim, kv_size] in one stream");
+            }
+        }
+    }
+
+    // plan header
+    std::vector<int32_t> plan(GGML_QWEN3TTS_HDR_SIZE, 0);
+    {
+        int32_t * h = plan.data();
+        h[GGML_QWEN3TTS_HDR_VERSION]      = GGML_QWEN3TTS_VERSION;
+        h[GGML_QWEN3TTS_HDR_N_LAYER_T]    = n_layer_t;
+        h[GGML_QWEN3TTS_HDR_N_LAYER_CP]   = n_layer_cp;
+        h[GGML_QWEN3TTS_HDR_N_EMBD]       = n_embd;
+        h[GGML_QWEN3TTS_HDR_N_HEAD]       = n_head;
+        h[GGML_QWEN3TTS_HDR_N_HEAD_KV]    = n_head_kv;
+        h[GGML_QWEN3TTS_HDR_HEAD_DIM]     = hd;
+        h[GGML_QWEN3TTS_HDR_N_FF_T]       = n_ff_t;
+        h[GGML_QWEN3TTS_HDR_N_HEAD_CP]    = n_head_cp;
+        h[GGML_QWEN3TTS_HDR_N_HEAD_KV_CP] = n_head_kv_cp;
+        h[GGML_QWEN3TTS_HDR_HEAD_DIM_CP]  = hd_cp;
+        h[GGML_QWEN3TTS_HDR_N_FF_CP]      = n_ff_cp;
+        h[GGML_QWEN3TTS_HDR_N_VOCAB_T]    = n_vocab_t;
+        h[GGML_QWEN3TTS_HDR_N_VOCAB_CP]   = n_vocab_cp;
+        h[GGML_QWEN3TTS_HDR_N_CB]         = n_cb;
+        h[GGML_QWEN3TTS_HDR_KV_SIZE]      = (int32_t) kv_size;
+        memcpy(&h[GGML_QWEN3TTS_HDR_EPS],      &eps,      sizeof(float));
+        memcpy(&h[GGML_QWEN3TTS_HDR_THETA_T],  &theta_t,  sizeof(float));
+        memcpy(&h[GGML_QWEN3TTS_HDR_THETA_CP], &theta_cp, sizeof(float));
+        h[GGML_QWEN3TTS_HDR_N_DESC] = ggml_qwen3tts_n_desc(h);
+    }
+    const int n_desc = plan[GGML_QWEN3TTS_HDR_N_DESC];
+    plan.resize(GGML_QWEN3TTS_HDR_SIZE + (size_t) n_desc * GGML_QWEN3TTS_DESC_SIZE, 0);
+
+    auto f = std::make_unique<mtmd_qwen3tts_fused>();
+    const int64_t n_state = ggml_qwen3tts_frame_state_size(plan.data());
+    f->buf_state.reset(ggml_backend_alloc_buffer(backend, (size_t) n_state * sizeof(float)));
+    if (!f->buf_state) {
+        return fail("cannot allocate the state");
+    }
+    ggml_backend_buffer_clear(f->buf_state.get(), 0);
+
+    // descriptors, each buffer a tensor lives in becomes an arena
+    std::vector<ggml_backend_buffer_t> bufs;
+    const char * why = nullptr;
+    auto put = [&](int idx, ggml_backend_buffer_t buf, size_t offs, ggml_type type,
+                   int64_t ne0, int64_t ne1, int64_t ne2, size_t nb1, size_t nb2) {
+        if (why) {
+            return;
+        }
+        if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) != dev) {
+            why = "a tensor is not on the mmproj device (offload the whole backbone to it)";
+            return;
+        }
+        int a = -1;
+        for (size_t i = 0; i < bufs.size(); i++) {
+            if (bufs[i] == buf) {
+                a = (int) i;
+            }
+        }
+        if (a < 0) {
+            if (bufs.size() == GGML_QWEN3TTS_MAX_ARENAS) {
+                why = "the tensors span too many backend buffers";
+                return;
+            }
+            a = (int) bufs.size();
+            bufs.push_back(buf);
+        }
+        int32_t * d = plan.data() + GGML_QWEN3TTS_HDR_SIZE + (size_t) idx * GGML_QWEN3TTS_DESC_SIZE;
+        d[0]  = a;
+        d[1]  = (int32_t) type;
+        d[2]  = (int32_t) ne0;
+        d[3]  = (int32_t) ne1;
+        d[4]  = (int32_t) ne2;
+        d[5]  = 0;
+        d[6]  = (int32_t) ((uint64_t) offs & 0xFFFFFFFF);
+        d[7]  = (int32_t) ((uint64_t) offs >> 32);
+        d[8]  = (int32_t) ((uint64_t) nb1  & 0xFFFFFFFF);
+        d[9]  = (int32_t) ((uint64_t) nb1  >> 32);
+        d[10] = (int32_t) ((uint64_t) nb2  & 0xFFFFFFFF);
+        d[11] = (int32_t) ((uint64_t) nb2  >> 32);
+    };
+    // weights: f32, f16, bf16 or q8_0, norms f32; the device checks the rest of the plan
+    auto put_t = [&](int idx, const ggml_tensor * t, bool norm, int64_t ne2 = -1) {
+        if (why) {
+            return;
+        }
+        if (!t || !t->buffer || !t->data) {
+            why = "a tensor is missing or not allocated";
+            return;
+        }
+        const bool ok_type = norm ? t->type == GGML_TYPE_F32
+                                  : (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 ||
+                                     t->type == GGML_TYPE_Q8_0);
+        if (!ok_type) {
+            why = "a weight type is not supported (f32, f16, bf16, q8_0; f32 norms)";
+            return;
+        }
+        const size_t offs = (size_t) ((const char *) t->data - (const char *) ggml_backend_buffer_get_base(t->buffer));
+        put(idx, t->buffer, offs, t->type, t->ne[0], t->ne[1], ne2 < 0 ? t->ne[2] : ne2, t->nb[1], t->nb[2]);
+    };
+
+    for (int il = 0; il < n_layer_t; il++) {
+        auto idx = [&](ggml_qwen3tts_desc kind) { return ggml_qwen3tts_desc_index(plan.data(), kind, false, il); };
+        auto w   = [&](const char * name) { return lt("blk." + std::to_string(il) + "." + name + ".weight"); };
+        put_t(idx(GGML_QWEN3TTS_DESC_ATTN_NORM), w("attn_norm"),   true);
+        put_t(idx(GGML_QWEN3TTS_DESC_Q),         w("attn_q"),      false);
+        put_t(idx(GGML_QWEN3TTS_DESC_Q_NORM),    w("attn_q_norm"), true);
+        put_t(idx(GGML_QWEN3TTS_DESC_K),         w("attn_k"),      false);
+        put_t(idx(GGML_QWEN3TTS_DESC_K_NORM),    w("attn_k_norm"), true);
+        put_t(idx(GGML_QWEN3TTS_DESC_V),         w("attn_v"),      false);
+        put_t(idx(GGML_QWEN3TTS_DESC_O),         w("attn_output"), false);
+        put_t(idx(GGML_QWEN3TTS_DESC_FFN_NORM),  w("ffn_norm"),    true);
+        put_t(idx(GGML_QWEN3TTS_DESC_GATE),      w("ffn_gate"),    false);
+        put_t(idx(GGML_QWEN3TTS_DESC_UP),        w("ffn_up"),      false);
+        put_t(idx(GGML_QWEN3TTS_DESC_DOWN),      w("ffn_down"),    false);
+    }
+    for (int il = 0; il < n_layer_cp; il++) {
+        const mtmd_layer & l = cp.layers[il];
+        auto idx = [&](ggml_qwen3tts_desc kind) { return ggml_qwen3tts_desc_index(plan.data(), kind, true, il); };
+        put_t(idx(GGML_QWEN3TTS_DESC_ATTN_NORM), l.ln_1_w,    true);
+        put_t(idx(GGML_QWEN3TTS_DESC_Q),         l.q_w,       false);
+        put_t(idx(GGML_QWEN3TTS_DESC_Q_NORM),    l.q_norm,    true);
+        put_t(idx(GGML_QWEN3TTS_DESC_K),         l.k_w,       false);
+        put_t(idx(GGML_QWEN3TTS_DESC_K_NORM),    l.k_norm,    true);
+        put_t(idx(GGML_QWEN3TTS_DESC_V),         l.v_w,       false);
+        put_t(idx(GGML_QWEN3TTS_DESC_O),         l.o_w,       false);
+        put_t(idx(GGML_QWEN3TTS_DESC_FFN_NORM),  l.ln_2_w,    true);
+        put_t(idx(GGML_QWEN3TTS_DESC_GATE),      l.ff_gate_w, false);
+        put_t(idx(GGML_QWEN3TTS_DESC_UP),        l.ff_up_w,   false);
+        put_t(idx(GGML_QWEN3TTS_DESC_DOWN),      l.ff_down_w, false);
+    }
+    auto gidx = [&](ggml_qwen3tts_desc kind, int il = 0) { return ggml_qwen3tts_desc_index(plan.data(), kind, false, il); };
+    put_t(gidx(GGML_QWEN3TTS_DESC_OUTPUT_NORM),    lt("output_norm.weight"),   true);
+    put_t(gidx(GGML_QWEN3TTS_DESC_OUTPUT),         out_w,                      false);
+    put_t(gidx(GGML_QWEN3TTS_DESC_CP_OUTPUT_NORM), cp.gen_code_norm_w,         true);
+    put_t(gidx(GGML_QWEN3TTS_DESC_E0),             cp.gen_code_out_embd_w,     false);
+    put_t(gidx(GGML_QWEN3TTS_DESC_CP_EMBD),        cp.gen_code_embd_w,         false);
+    put_t(gidx(GGML_QWEN3TTS_DESC_CP_HEAD),        cp.gen_code_head_w,         false);
+    for (int il = 0; il < n_layer_t; il++) {
+        // the KV cache is F16, checked above
+        put_t(gidx(GGML_QWEN3TTS_DESC_KV_K, il), kk[il], false, 1);
+        put_t(gidx(GGML_QWEN3TTS_DESC_KV_V, il), vv[il], false, 1);
+    }
+    put(gidx(GGML_QWEN3TTS_DESC_STATE), f->buf_state.get(), 0, GGML_TYPE_F32, n_state, 1, 1,
+        (size_t) n_state * sizeof(float), (size_t) n_state * sizeof(float));
+    if (why) {
+        return fail(why);
+    }
+
+    // the node: plan, u, embd_add and the result in a buffer of their own, the arenas alias the buffers found above
+    ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * (8 + GGML_QWEN3TTS_MAX_ARENAS) + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    f->ctx.reset(ggml_init(ip));
+    ggml_context * c = f->ctx.get();
+    ggml_tensor * t_plan = ggml_new_tensor_1d(c, GGML_TYPE_I32, (int64_t) plan.size());
+    f->u        = ggml_new_tensor_1d(c, GGML_TYPE_F32, n_cb);
+    f->embd_add = ggml_new_tensor_1d(c, GGML_TYPE_F32, n_embd);
+    ggml_tensor * arenas[GGML_QWEN3TTS_MAX_ARENAS] = {};
+    for (size_t i = 0; i < bufs.size(); i++) {
+        arenas[i] = ggml_new_tensor_1d(c, GGML_TYPE_I8, (int64_t) ggml_backend_buffer_get_size(bufs[i]));
+        ggml_format_name(arenas[i], "qwen3tts_arena_%d", (int) i);
+        if (ggml_backend_tensor_alloc(bufs[i], arenas[i], ggml_backend_buffer_get_base(bufs[i])) != GGML_STATUS_SUCCESS) {
+            return fail("cannot alias a backend buffer");
+        }
+        if (bufs[i] == f->buf_state.get()) {
+            f->state = arenas[i];
+        }
+    }
+    f->top_k      = inp->top_k;
+    f->temp       = inp->temp;
+    f->penalty    = inp->penalty_repeat > 0.0f ? inp->penalty_repeat : 1.0f;
+    f->min_frames = inp->min_frames;
+    f->eos        = inp->eos;
+    // codes past the codebook size are control codes, suppressed except eos
+    f->res = ggml_qwen3tts_frame(c, t_plan, f->u, f->embd_add, nullptr, arenas, (int) bufs.size(), n_vocab_t,
+                                 f->top_k, f->temp, f->top_k, f->temp, f->penalty, f->min_frames, f->eos,
+                                 n_vocab_cp, n_vocab_t);
+    f->buf_io.reset(ggml_backend_alloc_ctx_tensors(c, backend));
+    if (!f->buf_io) {
+        return fail("cannot allocate the inputs");
+    }
+    // the graph is computed without a scheduler: ask the backend, which otherwise aborts on the node
+    // (no cooperative launch, too little shared memory, arenas outside plain device buffers, HIP/MUSA, Metal)
+    if (!ggml_backend_supports_op(backend, f->res)) {
+        return fail("the mmproj backend cannot run GGML_OP_QWEN3TTS_FRAME");
+    }
+    ggml_backend_tensor_set(t_plan, plan.data(), 0, plan.size() * sizeof(int32_t));
+    f->gf = ggml_new_graph(c);
+    ggml_build_forward_expand(f->gf, f->res);
+
+    f->lctx      = lctx;
+    f->kv        = kv;
+    f->n_embd    = n_embd;
+    f->n_cb      = n_cb;
+    f->n_vocab_t = n_vocab_t;
+    f->kv_size   = (int32_t) kv_size;
+    LOG_INF("%s: fused frame bound: %d + %d layers, %d codebooks, kv_size %d, %zu arenas\n", __func__,
+            n_layer_t, n_layer_cp, n_cb, (int) kv_size, bufs.size());
+    return f;
+}
+
+static int32_t mtmd_gen_code_qwen3tts_fused(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
+    ggml_backend_t backend = ctx->ctx_gen_a->backends.backend;
+    auto & f = ctx->qwen3tts_fused;
+
+    if (inp->top_p < 1.0f) {
+        LOG_ERR("%s: the fused frame has no top-p\n", __func__);
+        return 1;
+    }
+    if (!inp->embd_add) {
+        LOG_ERR("%s: the fused frame needs embd_add\n", __func__);
+        return 1;
+    }
+
+    if (inp->logits) {
+        // a new utterance; a re-created backbone context or cache, or other sampling settings, rebuild the binding
+        const std::vector<ggml_tensor *> kv = llama_memory_get_tensors(llama_get_memory(inp->backbone));
+        const float penalty = inp->penalty_repeat > 0.0f ? inp->penalty_repeat : 1.0f;
+        if (!f || f->lctx != inp->backbone || f->kv != kv || f->top_k != inp->top_k || f->temp != inp->temp ||
+            f->penalty != penalty || f->min_frames != inp->min_frames || f->eos != inp->eos) {
+            f.reset();
+            f = mtmd_qwen3tts_fused_bind(ctx, inp, kv);
+            if (!f) {
+                return 1;
+            }
+        }
+        if (!inp->embd || inp->n_logits != (size_t) f->n_vocab_t || inp->backbone_n_past <= 0 || inp->backbone_n_past > f->kv_size) {
+            LOG_ERR("%s: the first frame needs embd, %d logits and the prompt length (1 .. %d)\n", __func__, f->n_vocab_t, f->kv_size);
+            return 1;
+        }
+        // state: k, P0, eos, codes, then h, logits0, pen
+        std::vector<float> & st = f->host;
+        st.assign(GGML_QWEN3TTS_STATE_H + (size_t) f->n_embd + 2 * (size_t) f->n_vocab_t, 0.0f);
+        st[GGML_QWEN3TTS_STATE_P0] = (float) inp->backbone_n_past;
+        std::copy(inp->embd,   inp->embd   + f->n_embd,    st.begin() + GGML_QWEN3TTS_STATE_H);
+        std::copy(inp->logits, inp->logits + f->n_vocab_t, st.begin() + GGML_QWEN3TTS_STATE_H + f->n_embd);
+        ggml_backend_tensor_set(f->state, st.data(), 0, st.size() * sizeof(float));
+        f->owner = state;
+        f->k     = 0;
+    } else if (!f || f->owner != state || f->lctx != inp->backbone) {
+        LOG_ERR("%s: no utterance of this state in progress, its first frame passes the backbone logits\n", __func__);
+        return 1;
+    }
+
+    // uniforms in [0, 1) for codebook 0 and each code predictor head
+    float u[GGML_QWEN3TTS_MAX_CB];
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    for (int i = 0; i < f->n_cb; i++) {
+        u[i] = std::min(dist(state->gen_state->rng), 0x1.fffffep-1f);
+    }
+    ggml_backend_tensor_set(f->u,        u,              0, (size_t) f->n_cb   * sizeof(float));
+    ggml_backend_tensor_set(f->embd_add, inp->embd_add,  0, (size_t) f->n_embd * sizeof(float));
+    if (ggml_backend_graph_compute(backend, f->gf) != GGML_STATUS_SUCCESS) {
+        LOG_ERR("%s: fused frame failed\n", __func__);
+        f.reset();
+        return 1;
+    }
+
+    // result: flag, k used, c0, 0, codes, h
+    const size_t n_read = 4 + (size_t) f->n_cb + (size_t) f->n_embd;
+    f->host.resize(n_read);
+    ggml_backend_tensor_get(f->res, f->host.data(), 0, n_read * sizeof(float));
+    const float * r = f->host.data();
+    if (r[0] < 0.0f) {
+        LOG_ERR("%s: the device rejected the fused frame plan\n", __func__);
+        f.reset();
+        return 1;
+    }
+    if ((int32_t) r[1] != f->k) {
+        LOG_ERR("%s: fused frame %d ran as frame %d\n", __func__, f->k, (int32_t) r[1]);
+        f.reset();
+        return 1;
+    }
+    if (r[0] != 0.0f) {
+        if (r[0] == 2.0f) {
+            LOG_WRN("%s: the backbone KV cache is full after %d frames\n", __func__, f->k);
+        }
+        out->is_eos = true;
+        f->owner = nullptr;
+        return 0;
+    }
+    state->out_codes.resize((size_t) f->n_cb);
+    for (int g = 0; g < f->n_cb; g++) {
+        state->out_codes[(size_t) g] = (int32_t) r[4 + g];
+    }
+    state->out_embd.assign(r + 4 + f->n_cb, r + 4 + f->n_cb + f->n_embd);
+    out->codes   = state->out_codes.data();
+    out->n_codes = state->out_codes.size();
+    out->embd    = state->out_embd.data();
+    f->k++;
+    return 0;
+}
+
 static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * state, const mtmd_gen_inp * inp, mtmd_gen_out * out) {
     mtmd_subcontext * sctx = ctx->ctx_gen_a.get();
     if (!sctx) {
@@ -4302,6 +4846,10 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     }
 
     *out = {};
+
+    if (sctx->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE && inp->backbone) {
+        return mtmd_gen_code_qwen3tts_fused(ctx, state, inp, out);
+    }
 
     if (sctx->model.proj_type == PROJECTOR_TYPE_YUE2_GEN) {
         return inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE ? mtmd_gen_flow_yue2(ctx, state, inp, out)
@@ -4507,32 +5055,13 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     params.out_audio   = &state->out_audio;
     params.gen_state   = state->gen_state;
 
-    // qwen3tts: the first call puts the end of the reference before its codes, so the speech continues from it
-    // a batch shorter than the window carries a wrong state, so the reference only fills the free part of this window
-    size_t n_ref_used = 0;
-    size_t n_frames   = 0;
-    if (sctx->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && has_codes) {
-        const size_t n_codes = (size_t) sctx->model.gen_code_head_w->ne[2] + 1;
-        if (!state->ref.tokens.empty() && !state->ref_decoded) {
-            state->ref_decoded = true;
-            const size_t n_win = (size_t) sctx->model.hparams.wav_tfm_swa;
-            const size_t n_in  = in_codes.size() / n_codes;
-            n_ref_used = std::min(state->ref.tokens.size() / n_codes, n_win > n_in ? n_win - n_in : 0);
-            in_codes.insert(in_codes.begin(), state->ref.tokens.end() - (std::ptrdiff_t) (n_ref_used * n_codes), state->ref.tokens.end());
-        }
-        n_frames = in_codes.size() / n_codes;
-    }
-
+    // qwen3tts: exactly the given frames are decoded, any split of a stream gives the same audio;
+    // the caller primes the state with the reference codes so the speech continues from them
     params.codes = has_codes ? &in_codes : nullptr;
     params.feats = has_feats ? &in_feats : nullptr;
     if (!sctx->encode(&params)) {
         LOG_ERR("%s: encode failed (code2wav)\n", __func__);
         return 1;
-    }
-
-    if (n_ref_used > 0) {
-        const size_t hop = state->out_audio.size() / n_frames;
-        state->out_audio.erase(state->out_audio.begin(), state->out_audio.begin() + (std::ptrdiff_t) (n_ref_used * hop));
     }
 
     out->audio      = state->out_audio.data();

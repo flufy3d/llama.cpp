@@ -2,10 +2,17 @@
 
 #include <string>
 
-// on-device sampling: top-k, top-p, then a random draw
+// on-device sampling: temperature, top-k, top-p, then a random draw; temp <= 0 is greedy
 ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::do_sampling(ggml_tensor * logits, ggml_tensor * inp_rand) const {
     logits = ggml_reshape_1d(ctx0, logits, ggml_nelements(logits));
     const int64_t n_vocab = logits->ne[0];
+
+    if (temp <= 0.0f) {
+        ggml_tensor * idx = ggml_argmax(ctx0, logits);
+        cb(idx, "sample_token_id", -1);
+        return idx;
+    }
+    const float inv_temp = 1.0f / temp;
 
     // sort a's rows by idx
     auto sort_by = [this](ggml_tensor * a, ggml_tensor * idx) {
@@ -28,7 +35,7 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::do_sampling(ggml_tensor * logit
         ggml_tensor * sorted_logits = sort_by(cur, sorted_idx);
         candidates = candidates ? sort_by(candidates, sorted_idx) : sorted_idx;
 
-        ggml_tensor * probs = ggml_soft_max(ctx0, sorted_logits);
+        ggml_tensor * probs = ggml_soft_max_ext(ctx0, sorted_logits, nullptr, inv_temp, 0.0f);
         ggml_tensor * cdf   = ggml_cumsum(ctx0, probs);
 
         // keep_mask[i] = 1 once cdf[i] crosses top_p
@@ -50,12 +57,14 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code_gen::do_sampling(ggml_tensor * logit
     }
 
     // draw one token: find where the cdf crosses inp_rand
-    ggml_tensor * probs  = ggml_soft_max(ctx0, cur);
+    ggml_tensor * probs  = ggml_soft_max_ext(ctx0, cur, nullptr, inv_temp, 0.0f);
     ggml_tensor * cumsum = ggml_cumsum(ctx0, probs);
 
+    // the draw is the first entry whose cdf exceeds inp_rand: n - count(cdf > u)
+    // rounding can leave cdf[n-1] just below 1, so at least one entry is counted to keep the index in range
     ggml_tensor * diff       = ggml_sub(ctx0, cumsum, inp_rand);
     ggml_tensor * cross_mask = ggml_step(ctx0, diff);
-    ggml_tensor * idxf       = ggml_sum(ctx0, cross_mask);
+    ggml_tensor * idxf       = ggml_clamp(ctx0, ggml_sum(ctx0, cross_mask), 1.0f, (float) cross_mask->ne[0]);
     ggml_tensor * idx        = ggml_cast(ctx0, ggml_scale_bias(ctx0, idxf, -1.0f, (float) cross_mask->ne[0]), GGML_TYPE_I32);
 
     if (candidates) {
@@ -418,15 +427,15 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::quant_decode(ggml_tensor * inp_
     return hidden;
 }
 
-// one pre_transformer layer over a batch of N = sliding_window new frames
-// attention runs over [(W-1)-frame prefix from the last batch] + [N new frames]
+// one pre_transformer layer over a batch of N new frames, any N >= 1
+// attention runs over [(W-1)-frame prefix from the last batches] + [N new frames], W = sliding window
 // RoPE positions come from a persisted counter, so phases line up across batches
 ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::tfm_layer_forward(ggml_tensor * cur, const mtmd_layer & layer, int il, int64_t window) const {
     const int     n_head    = hparams.wav_tfm_n_head;
     const int     n_head_kv = hparams.wav_tfm_n_head_kv;
     const int64_t d_head    = layer.q_w->ne[1] / n_head;
     const float   kq_scale  = 1.0f / sqrtf((float) d_head);
-    const int64_t W         = window > 0 ? window : hparams.wav_tfm_swa; // code2wav: == N, frames per batch
+    const int64_t W         = window > 0 ? window : hparams.wav_tfm_swa; // attention window, in frames
     const int64_t N         = cur->ne[1];
     const int64_t prefix    = W - 1;
     const int64_t total_kv  = prefix + N;
@@ -550,7 +559,7 @@ ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::dac_res_unit(ggml_tensor * x, c
     return ggml_add(ctx0, residual, h);
 }
 
-// RVQ codes -> raw PCM for a batch of N = sliding_window frames
+// RVQ codes -> raw PCM for a batch of N frames, the persisted state makes any split of a stream decode the same
 ggml_tensor * mtmd_graph_qwen3tts_gen::code2wav::decode(ggml_tensor * inp_codes) const {
     const auto & c2w = model.c2w;
 
@@ -780,7 +789,7 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build() {
         v_cache[il] = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d_head * n_head_kv, n_kv_pad), 0.0f);
     }
 
-    code_gen cg(*this, top_k, top_p);
+    code_gen cg(*this, top_k, top_p, temp);
 
     ggml_tensor * out_code_cache = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_codes);
     out_code_cache = cg.cache_set(out_code_cache, 0, code0);
@@ -819,7 +828,9 @@ ggml_cgraph * mtmd_graph_qwen3tts_gen::build() {
     cb(out_embd, "gen_audio_out", -1);
 
     // ---- MTMD_SUBCTX_GEN_PROCESS_GEN_WAV: 16 RVQ codes -> raw PCM ----
-    const int n_frames = hparams.wav_tfm_swa; // frames per batch, == the attention window
+    // frames of this batch, the attention window stays hparams.wav_tfm_swa (see tfm_layer_forward)
+    const int n_frames = n_wav_frames;
+    GGML_ASSERT(n_frames > 0);
 
     ggml_tensor * inp_codes = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_frames, n_codes);
     ggml_set_name(inp_codes, "inp_codes");
