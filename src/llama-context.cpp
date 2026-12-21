@@ -498,6 +498,17 @@ llama_context::llama_context(
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
                 }
+                auto set_prio_fn = (set_stream_prio_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_backend_stream_priority");
+                if (set_prio_fn) {
+                    set_stream_prio_fns.emplace_back(backend.get(), set_prio_fn);
+                }
+                auto get_prio_fn = (get_stream_prio_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_backend_stream_priority");
+                if (get_prio_fn) {
+                    get_stream_prio_fns.emplace_back(backend.get(), get_prio_fn);
+                }
+                if (!get_stream_prio_range_fn) {
+                    get_stream_prio_range_fn = (get_stream_prio_range_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_stream_priority_range");
+                }
             }
         }
 
@@ -4695,8 +4706,52 @@ void llama_detach_threadpool(llama_context * ctx) {
     ctx->detach_threadpool();
 }
 
+void llama_context::set_stream_priority(int32_t priority) {
+    for (auto & fn : set_stream_prio_fns) {
+        fn.second(fn.first, (int) priority);
+    }
+}
+
+int32_t llama_context::get_stream_priority() const {
+    if (!get_stream_prio_fns.empty()) {
+        return (int32_t) get_stream_prio_fns[0].second(get_stream_prio_fns[0].first);
+    }
+    return 0;
+}
+
+bool llama_context::get_stream_priority_range(int32_t * least, int32_t * greatest) const {
+    if (!get_stream_prio_range_fn) {
+        return false;
+    }
+    int l = 0, g = 0;
+    if (get_stream_prio_range_fn(0, &l, &g) != 0) {
+        return false;
+    }
+    if (least) {
+        *least = l;
+    }
+    if (greatest) {
+        *greatest = g;
+    }
+    return true;
+}
+
 void llama_set_n_threads(llama_context * ctx, int32_t n_threads, int32_t n_threads_batch) {
     ctx->set_n_threads(n_threads, n_threads_batch);
+}
+
+void llama_set_stream_priority(llama_context * ctx, int32_t priority) {
+    if (ctx) {
+        ctx->set_stream_priority(priority);
+    }
+}
+
+int32_t llama_get_stream_priority(llama_context * ctx) {
+    return ctx ? ctx->get_stream_priority() : 0;
+}
+
+bool llama_get_stream_priority_range(llama_context * ctx, int32_t * least, int32_t * greatest) {
+    return ctx ? ctx->get_stream_priority_range(least, greatest) : false;
 }
 
 int32_t llama_n_threads(llama_context * ctx) {

@@ -959,6 +959,10 @@ struct mtmd_model_loader {
                             hparams.audio_chunk_len   = 4;
                             hparams.warmup_audio_size = 400;
                         }
+                        if (model.proj_type == PROJECTOR_TYPE_QWEN3A) {
+                            // mtmd_audio_preprocessor_qwen3a splits audio into 800-frame (n_window_infer) windows
+                            hparams.warmup_audio_size = 800;
+                        }
                     } break;
                 case PROJECTOR_TYPE_VOXTRAL_RT:
                     {
@@ -1031,6 +1035,8 @@ struct mtmd_model_loader {
                         hparams.audio_n_fft       = 1024;
                         hparams.audio_window_len  = 1024;
                         hparams.audio_hop_len     = 256;
+                        // 1000 frames ≈ 10.7s at 24 kHz / 256 hop (covers typical reference clips without 32s over-reservation)
+                        hparams.warmup_audio_size = 1000;
                     } break;
                 case PROJECTOR_TYPE_CHATTERBOX_SPKENC:
                     {

@@ -31,6 +31,15 @@ GGML_BACKEND_API void * ggml_backend_cuda_get_stream(ggml_backend_t backend);
 GGML_BACKEND_API void ggml_backend_cuda_set_stream_priority(int priority_level);
 GGML_BACKEND_API int  ggml_backend_cuda_get_stream_priority(void);
 
+// Per-backend hardware CUDA stream priority API.
+// Returns 0 on success with *least >= *greatest (lower numeric value = higher priority in CUDA).
+GGML_BACKEND_API int  ggml_backend_cuda_get_stream_priority_range(int device, int * least, int * greatest);
+// Bind this CUDA backend instance to a stream created with cudaStreamCreateWithPriority (clamped to [greatest, least]).
+// Streams are cached per priority on the backend context so switching priority does not destroy streams or flush CUDA graphs.
+GGML_BACKEND_API void ggml_backend_cuda_set_backend_stream_priority(ggml_backend_t backend, int cuda_prio);
+// Query the active hardware CUDA stream priority via cudaStreamGetPriority (0 if non-CUDA or error).
+GGML_BACKEND_API int  ggml_backend_cuda_get_backend_stream_priority(ggml_backend_t backend);
+
 // device buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
 

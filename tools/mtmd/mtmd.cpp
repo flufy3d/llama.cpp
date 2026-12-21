@@ -1702,6 +1702,38 @@ void mtmd_free(mtmd_context * ctx) {
     delete ctx;
 }
 
+void mtmd_set_stream_priority(mtmd_context * ctx, int32_t priority) {
+    if (!ctx || !ctx->backends || !ctx->backends->backend) {
+        return;
+    }
+    ggml_backend_t be = ctx->backends->backend;
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) {
+        return;
+    }
+    using set_prio_t = void (*)(ggml_backend_t, int);
+    auto fn = (set_prio_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_backend_stream_priority");
+    if (fn) {
+        fn(be, (int) priority);
+    }
+}
+
+int32_t mtmd_get_stream_priority(mtmd_context * ctx) {
+    if (!ctx || !ctx->backends || !ctx->backends->backend) {
+        return 0;
+    }
+    ggml_backend_t be = ctx->backends->backend;
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) {
+        return 0;
+    }
+    using get_prio_t = int (*)(ggml_backend_t);
+    auto fn = (get_prio_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_backend_stream_priority");
+    return fn ? (int32_t) fn(be) : 0;
+}
+
 std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_internal_part> & parts, int n_merge) {
     std::vector<std::vector<const mtmd_bitmap *>> output;
     for (size_t i = 0; i < parts.size(); i++) {
@@ -5056,7 +5088,36 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     params.gen_state   = state->gen_state;
 
     // qwen3tts: exactly the given frames are decoded, any split of a stream gives the same audio;
-    // the caller primes the state with the reference codes so the speech continues from them
+    // the caller primes the state with the reference codes so the speech continues from them.
+    // Split calls larger than qwen3tts_wav_chunk so the shared compute buffer never grows past the warmup size.
+    if (sctx->model.proj_type == PROJECTOR_TYPE_QWEN3TTS_GEN && has_codes) {
+        const size_t n_codes  = (size_t) (sctx->model.gen_code_head_w->ne[2] + 1);
+        const size_t n_frames = in_codes.size() / n_codes;
+        const size_t chunk    = (size_t) mtmd_hparams::qwen3tts_wav_chunk;
+        if (n_frames > chunk && in_codes.size() == n_frames * n_codes) {
+            std::vector<float> merged;
+            std::vector<float> sub_audio;
+            std::vector<int32_t> sub_codes;
+            params.out_audio = &sub_audio;
+            params.codes     = &sub_codes;
+            params.feats     = nullptr;
+            for (size_t off = 0; off < n_frames; off += chunk) {
+                const size_t n = std::min(chunk, n_frames - off);
+                sub_codes.assign(in_codes.begin() + off * n_codes, in_codes.begin() + (off + n) * n_codes);
+                sub_audio.clear();
+                if (!sctx->encode(&params)) {
+                    LOG_ERR("%s: encode failed (code2wav chunk at frame %zu)\n", __func__, off);
+                    return 1;
+                }
+                merged.insert(merged.end(), sub_audio.begin(), sub_audio.end());
+            }
+            state->out_audio = std::move(merged);
+            out->audio       = state->out_audio.data();
+            out->n_samples   = state->out_audio.size();
+            return 0;
+        }
+    }
+
     params.codes = has_codes ? &in_codes : nullptr;
     params.feats = has_feats ? &in_feats : nullptr;
     if (!sctx->encode(&params)) {

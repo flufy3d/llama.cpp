@@ -1125,6 +1125,12 @@ extern "C" {
     // Get the number of threads used for prompt and batch processing (multiple token).
     LLAMA_API int32_t llama_n_threads_batch(struct llama_context * ctx);
 
+    // Per-context GPU compute stream priority (CUDA hardware priority: lower value = higher priority).
+    // No-op on backends that do not expose stream priority.
+    LLAMA_API void    llama_set_stream_priority(struct llama_context * ctx, int32_t priority);
+    LLAMA_API int32_t llama_get_stream_priority(struct llama_context * ctx);
+    LLAMA_API bool    llama_get_stream_priority_range(struct llama_context * ctx, int32_t * least, int32_t * greatest);
+
     // Set whether the context outputs embeddings or not
     // TODO: rename to avoid confusion with llama_get_embeddings()
     LLAMA_API void llama_set_embeddings(struct llama_context * ctx, bool embeddings);

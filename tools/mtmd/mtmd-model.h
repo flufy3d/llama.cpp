@@ -215,6 +215,8 @@ struct mtmd_hparams {
     static constexpr int32_t pockettts_max_spk_seconds = 30;
     // qwen3tts: the reference encoder mask is dense, so cost is quadratic in the clip
     static constexpr int32_t qwen3tts_max_ref_seconds = 30;
+    // qwen3tts code2wav max frames per graph call (streaming-invariant: splitting larger flushes gives identical PCM)
+    static constexpr int32_t qwen3tts_wav_chunk = 12;
     // fish_s2: the codec encoder runs at 44.1 kHz, memory grows with the clip
     static constexpr int32_t fish_s2_max_spk_seconds = 30;
     // voxcpm2: the AudioVAE encoder runs at 16 kHz, memory grows with the clip

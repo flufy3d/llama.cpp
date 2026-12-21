@@ -118,7 +118,10 @@ struct llama_context {
 
     void detach_threadpool();
 
-    void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
+    void    set_n_threads(int32_t n_threads, int32_t n_threads_batch);
+    void    set_stream_priority(int32_t priority);
+    int32_t get_stream_priority() const;
+    bool    get_stream_priority_range(int32_t * least, int32_t * greatest) const;
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
@@ -451,7 +454,14 @@ private:
     ggml_abort_callback abort_callback      = nullptr;
     void *              abort_callback_data = nullptr;
 
+    using set_stream_prio_t = void (*)(ggml_backend_t, int);
+    using get_stream_prio_t = int (*)(ggml_backend_t);
+    using get_stream_prio_range_t = int (*)(int, int *, int *);
+
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
+    std::vector<std::pair<ggml_backend_t, set_stream_prio_t>>            set_stream_prio_fns;
+    std::vector<std::pair<ggml_backend_t, get_stream_prio_t>>            get_stream_prio_fns;
+    get_stream_prio_range_t                                              get_stream_prio_range_fn = nullptr;
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;

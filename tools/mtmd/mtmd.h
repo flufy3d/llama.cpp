@@ -147,6 +147,10 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
+// Per-context GPU compute stream priority (CUDA hardware priority: lower value = higher priority).
+MTMD_API void    mtmd_set_stream_priority(mtmd_context * ctx, int32_t priority);
+MTMD_API int32_t mtmd_get_stream_priority(mtmd_context * ctx);
+
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk
 MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk);
