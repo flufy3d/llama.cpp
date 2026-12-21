@@ -108,7 +108,11 @@ static bool qsacap_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
 extern "C" {
 
 void * qsacap_init(const char * model_path, int n_ctx, int n_batch, int n_gpu_layers, int n_threads) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_QSA_DENSE", "1");
+#else
     setenv("LLAMA_QSA_DENSE", "1", 1);
+#endif
     llama_backend_init();
 
     llama_model_params mparams = llama_model_default_params();
